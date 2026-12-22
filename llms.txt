@@ -7,7 +7,7 @@
 - No need to build the compiler: ready kits run on Windows, on x86-64 Linux and in WSL 2.
 - A program needs nothing installed: no runtime, no Linux layer, no DLL of ours.
 - Tested with Anthropic's 466 test programs: 462 give on Windows Server 2022 and 2025 what they give on Linux (the other 4 depend on the system), and all 466 do on 8 Android phones (Android 10 to 17) and on AWS Graviton3.
-- What is proved and what is only tested is stated exactly in docs/proof/README.md. No proof reaches a Windows or ARM64 program from end to end.
+- What is proved and what is only tested is stated exactly in docs/proof/README.md. In short: the x86-64 machine code of a program with a verdict is proved, and a checker shows that a Windows .exe has that code; the translation to ARM64 is proved piece by piece (21,980 of 21,980 pieces); the system layers are tested, not proved, so no theorem covers a whole Windows or ARM64 program.
 
 ## Use it
 

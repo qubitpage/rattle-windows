@@ -20,7 +20,7 @@ use object::{Batch, Code, Contents, Declaration, Definition, Field, Object, Relo
 /// Where the import address table has the first function of the program's own DLLs, in words.
 pub use pe::first_own_slot;
 use pool::Pool;
-use runtime::{Calls, RuntimeConfig};
+use runtime::{Calls, Fills, RuntimeConfig};
 
 /// Why there is no program.
 #[derive(Drop)]
@@ -30,19 +30,37 @@ pub enum Error {
     Untranslated(Name, String),
 }
 
+/// What the runtime does first: it fills some statics, and calls `main` or what a proved build put before it.
+#[derive(Drop)]
+pub struct Start {
+    main: Declaration,
+    fills: Fills,
+}
+
+impl Start {
+    pub fn new(main: Declaration, fills: Fills) -> Self {
+        Start { main, fills }
+    }
+
+    /// Of a program that no verdict is about.
+    pub fn of(main_crate: &str, objects: &[Object], pool: &Pool) -> Result<Self, Error> {
+        let fills = unproved(&[holders(objects, pool)]).map_err(|error| Error::Build(error))?;
+        Ok(Start { main: declare_main(main_crate), fills })
+    }
+}
+
 /// Like `link_program`, for x86-64 Windows. No theorem covers it. `dlls` are those that the program imports from, each with
 /// its functions; `objects` then has their stubs, and `exit` is the routine that ends the process.
 pub fn link_windows_program(
     mut objects: Vec<Object>,
-    main_crate: &str,
+    start: Start,
     dlls: &[(String, Vec<Name>)],
     exit: Option<Code>,
     limits: CompilationConfig,
     config: RuntimeConfig,
     pool: &Pool,
 ) -> Result<Rope, Error> {
-    let main = declare_main(main_crate);
-    let fills = unproved(&[holders(&objects, pool)]).map_err(|error| Error::Build(error))?;
+    let Start { main, fills } = start;
     let reserve = tables::stack_reserve();
     let calls = in_objects(&objects, pool);
     let mut runtime = runtime_windows::object(main, &calls, &fills, config, reserve);
@@ -84,13 +102,12 @@ fn with_exit(runtime: &Object, exit: &Code) -> Object {
 /// Like `link_program`, for ARM64. No theorem covers it.
 pub fn link_arm64_program(
     mut objects: Vec<Object>,
-    main_crate: &str,
+    start: Start,
     limits: CompilationConfig,
     config: RuntimeConfig,
     pool: &Pool,
 ) -> Result<Rope, Error> {
-    let main = declare_main(main_crate);
-    let fills = unproved(&[holders(&objects, pool)]).map_err(|error| Error::Build(error))?;
+    let Start { main, fills } = start;
     let reserve = tables::stack_reserve();
     let calls = in_objects(&objects, pool);
     let (system_call, end_thread) = (arm64::blob::system_call(), arm64::end_thread());

@@ -336,7 +336,25 @@ fn needed(insts: &[(usize, Inst)], leads: &[u32]) -> Vec<bool> {
     }
 }
 
-/// What set the flags last, before each instruction. Where ways meet that differ, it is unknown.
+/// What two ways to set the flags have in common, where the program may come either way.
+fn common(a: Flags, b: Flags) -> Flags {
+    let is_result = |it: Flags| matches!(it, Flags::Sub | Flags::Add | Flags::Logic | Flags::Step);
+    let has_sign = |it: Flags| is_result(it) || it == Flags::Sign;
+    if a == b {
+        a
+    } else if is_result(a) && is_result(b) {
+        // All but the carry, which a subtraction has the other way round.
+        Flags::Step
+    } else if has_sign(a) && has_sign(b) {
+        Flags::Sign
+    } else if (has_sign(a) || a == Flags::Equality) && (has_sign(b) || b == Flags::Equality) {
+        Flags::Equality
+    } else {
+        Flags::Unknown
+    }
+}
+
+/// What set the flags last, before each instruction, or what is common to all that may have.
 fn known(insts: &[(usize, Inst)], leads: &[u32], is_target: &[bool], is_in_table: &[bool]) -> Vec<Flags> {
     let mut known: Vec<Option<Flags>> = vec![None; insts.len() + 1];
     // A function's start, and what only an address leads to, such as a table's entries.
@@ -355,8 +373,7 @@ fn known(insts: &[(usize, Inst)], leads: &[u32], is_target: &[bool], is_in_table
     fn meet(known: &mut Option<Flags>, flags: Flags) -> bool {
         let new = match *known {
             None => flags,
-            Some(old) if old == flags => flags,
-            _ => Flags::Unknown,
+            Some(old) => common(old, flags),
         };
         let is_new = *known != Some(new);
         *known = Some(new);

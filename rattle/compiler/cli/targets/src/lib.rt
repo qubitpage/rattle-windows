@@ -14,10 +14,12 @@ use cli::arguments::Arguments;
 use cli::steps::{boundary_of, check_versions, image_error, link_error, open_objects, pruned, read_objects};
 use cli::stored::{self, Input};
 use cli::{disk, messages};
+use codegen::Unlinked;
 use driver::TargetOs;
 use hosted::Image;
 use mir::PackedDeclaration;
-use object::Object;
+use object::{Object, Rope};
+use other_targets::Start;
 use pool::Pool;
 
 /// The arguments, where `@FILE` stands for the lines of a file. Windows takes no command line of over 32,767 characters.
@@ -78,19 +80,36 @@ pub fn link_inputs(
     let needed = stored::load_reached(&inputs, main, pool)?;
     parallel::leave(pool, inputs);
 
-    let (limits, config) = (arguments.limits, arguments.runtime());
-    let linked = if arguments.is_arm64 {
-        other_targets::link_arm64_program(needed, arguments.crate_name, limits, config, pool)
-    } else if arguments.target_os == TargetOs::Windows {
-        other_targets::link_windows_program(needed, arguments.crate_name, &[], None, limits, config, pool)
-    } else {
-        codegen::link_program(needed, arguments.crate_name, limits, config, pool).map_err(|error| other_targets::Error::Build(error))
-    };
-    let program = linked.map_err(|error| problem(arguments, &error))?;
+    if !arguments.is_arm64 && arguments.target_os != TargetOs::Windows {
+        let program = codegen::link_program(needed, arguments.crate_name, arguments.limits, arguments.runtime(), pool)
+            .map_err(|error| link_error(arguments, &error))?;
+        return write(arguments, program, pool);
+    }
+    let start = Start::of(arguments.crate_name, &needed, pool).map_err(|error| problem(arguments, &error))?;
+    link_started(arguments, needed, start, pool)
+}
 
+fn write(arguments: &Arguments<'_>, program: Rope, pool: &Pool) -> Result<(), String> {
     let outcome = disk::write_executable(arguments.output, &program);
     parallel::leave(pool, program.into_runs());
     outcome
+}
+
+/// Links what a proved build made, for a target other than x86-64 Linux, with its runtime in place of Linux's. The program calls no
+/// foreign code.
+pub fn link_proved(arguments: &Arguments<'_>, unlinked: Unlinked, pool: &Pool) -> Result<(), String> {
+    let (objects, main, fills) = unlinked.into_parts().map_err(|error| link_error(arguments, &error))?;
+    link_started(arguments, objects, Start::new(main, fills), pool)
+}
+
+fn link_started(arguments: &Arguments<'_>, needed: Vec<Object>, start: Start, pool: &Pool) -> Result<(), String> {
+    let (limits, config) = (arguments.limits, arguments.runtime());
+    let linked = if arguments.is_arm64 {
+        other_targets::link_arm64_program(needed, start, limits, config, pool)
+    } else {
+        other_targets::link_windows_program(needed, start, &[], None, limits, config, pool)
+    };
+    write(arguments, linked.map_err(|error| problem(arguments, &error))?, pool)
 }
 
 fn problem(arguments: &Arguments<'_>, error: &other_targets::Error) -> String {
@@ -135,7 +154,8 @@ fn link_with_dlls(
     let (limits, config) = (arguments.limits, arguments.runtime());
     // `ExitProcess` is the first function that the runtime imports.
     let exit = other_adapters::windows::exit(0);
-    let program = other_targets::link_windows_program(needed, arguments.crate_name, &dlls, Some(exit), limits, config, pool)
+    let start = Start::of(arguments.crate_name, &needed, pool).map_err(|error| problem(arguments, &error))?;
+    let program = other_targets::link_windows_program(needed, start, &dlls, Some(exit), limits, config, pool)
         .map_err(|error| problem(arguments, &error))?;
     disk::write_executable(arguments.output, &program)
 }

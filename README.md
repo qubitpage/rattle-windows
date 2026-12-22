@@ -130,7 +130,7 @@ On ARM64, the same 466 programs, compared in the same way:
 | C code | static, on x86-64 Linux | adds DLLs and callbacks with Microsoft's convention on Windows, and C on ARM64 Linux ([`abi/ffi`](rattle/compiler/backend/abi/ffi)) |
 | `-O3` | x86-64 Linux | also for Windows and ARM64 |
 | The compiler itself | a Linux program | also [a Windows one](rattle/compiler/cli/windows), written in Rattle |
-| Proofs | to an x86-64 Linux executable | adds the step [`compile`](docs/proof/README.md), from verified MIR to any target, and [a proof with Z3](rattle/tests/arm64/proof) of the translation to ARM64 |
+| Proofs | to an x86-64 Linux executable | adds the step [`compile`](docs/proof/README.md), which gives the proved x86-64 code to any target, [a check](rattle/tests/windows/proof/same_code.py) that a Windows `.exe` has just that code, and [a proof with Z3 and Bitwuzla](rattle/tests/arm64/proof) of the translation to ARM64 |
 | Android apps | — | [`android-kit`](android-kit): a script that makes a signed `.apk` or `.aab`, and the small host app that shows the program |
 | Start | from Linux's stack | Windows' command line and environment, a check of the processor |
 | Windows' API | — | the [`windows`](rattle/library/windows/src/lib.rt) crate: any function of any DLL, windows, messages, painting |
@@ -140,7 +140,7 @@ The language, the type checker, the optimizer, the standard library's code and t
 
 ## What is not there
 
-- **No proof reaches a Windows or ARM64 executable from end to end.** What can be proved is: a program's verified form (MIR), with Rattle's own `verdict`, and the ARM64 translator's work piece by piece, with Z3. The code generator for Windows, the system layers and the linkers are tested, not verified. [Exactly what is proved, and on what assumptions →](docs/proof/README.md)
+- **No proof covers a whole Windows or ARM64 program.** What is proved: the program's verified form (MIR), with Rattle's own `verdict`; its x86-64 code, which the Windows `.exe` has function by function, as a checker shows; and the ARM64 translator's work piece by piece, with Z3 and Bitwuzla. The system layers, how Windows loads the file, and the ARM64 linker are tested, not verified. [Exactly what is proved, and on what assumptions →](docs/proof/README.md)
 - **No independent security audit.** We made [our own review](docs/security/REVIEW.md), and 0.3.0 fixes the ten problems that it found in 0.2. Like Rattle itself, this is a research preview.
 - Windows on ARM, macOS and iOS; C code in Android apps.
 

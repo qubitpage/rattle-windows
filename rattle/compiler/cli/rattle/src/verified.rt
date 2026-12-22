@@ -4,18 +4,20 @@
 //! Compiles the MIR that `verdict --mir` wrote, for any target.
 //!
 //! The verdict is about just this MIR: the program meets its contract and has no undefined behavior, on any run of the
-//! language's model. No theorem covers what this step does with it, or the runtime. It is trusted that the file is the one that
-//! a verdict wrote, as with an executable.
+//! language's model. The proved backend builds it here for x86-64 Linux as `verdict` would, with the same bytes, so `Builds` holds of
+//! its code. For another target, that same code gets that target's runtime, and for ARM64 it is translated. No theorem covers
+//! those, or the second link. It is trusted that the file is the one that a verdict wrote, as with an executable.
 
-use crate::{bodies, config};
+use crate::proved::worded;
+use crate::{config, notes};
+use backend::Program;
 use base::ItemId;
 use cli::arguments::Arguments;
 use cli::mir_file::MirFile;
-use cli::{disk, stored};
-use mir::{BodyBuf, Function, Generics, List, PackedFunction};
-use mir_library::{Bodies, Declared, Defined, Hint, Source};
+use cli::{disk, messages};
+use driver::TargetOs;
+use mir_library::Bodies;
 use pool::Pool;
-use std::collections::HashMap;
 
 #[never_panics]
 #[unconfined]
@@ -33,60 +35,48 @@ pub fn compile(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
     if !limits.is_same(arguments.limits) {
         return Err(String::from("error: the verdict is for other limits, so give `compile` the same `--max-..` options"));
     }
-
-    // Only what the attributes ask for is taken from the hints, and each body from the verdict.
-    let mut marks = HashMap::new();
-    if let Ok(all) = encoding::list_from_bytes::<Bodies>(hints.to_vec().as_slice()) {
-        for bodies in &all {
-            for it in bodies.functions() {
-                if let Some(source) = &it.source {
-                    marks.insert(it.id, source.summary.hint);
-                }
-            }
-        }
+    if !arguments.dlls.is_empty() || arguments.image.is_some() {
+        return Err(String::from("error: a file of MIR calls no foreign code, so `compile` takes no `--dll` and no `--image`"));
     }
-
-    let mut all = Vec::new();
-    for unit in crates.as_slice() {
-        let (mut functions, mut declarations) = (Vec::new(), Vec::new());
-        for it in unit.functions() {
-            let hint = marks.get(&it.id()).copied().unwrap_or(Hint::UNMARKED);
-            functions.push(Defined {
-                id: it.id(),
-                name: it.name().clone(),
-                header: Some(without_body(it.item(), it.id() == main)),
-                source: Some(Source::new(it.item().clone(), hint)),
-            });
-        }
-        for it in unit.declarations() {
-            declarations.push(Declared { id: it.id(), name: it.name().clone(), declaration: it.item().clone() });
-        }
-        all.push(Bodies::new(functions, declarations, Vec::new()));
-    }
-
-    let object = bodies::whole_object(arguments, all, config::of(arguments), pool)?;
-    target_steps::link_inputs(arguments, vec![stored::Input::Loaded(object)], &[], pool)?;
-    disk::note(
-        "if `verdict` wrote this file, its proof covers the program down to this MIR; no theorem covers how it was compiled here, or the runtime",
-    )
-}
-
-/// What the other functions need to know of one. A verdict's file has only the whole ones, with the terms that their bodies use
-/// among those of their types. The runtime expects `main`'s with none.
-#[never_panics]
-fn without_body(function: &PackedFunction, is_main: bool) -> PackedFunction {
-    let (whole, body) = (function.get(), BodyBuf::new());
-    let generics = if is_main && whole.generics.parameter_count == 0 {
-        Generics { parameter_count: 0, terms: List::empty() }
-    } else {
-        whole.generics
+    let Ok(hints) = encoding::list_from_bytes::<Bodies>(hints.to_vec().as_slice()) else {
+        return Err(format!("error: the hints in `{path}` are damaged"));
     };
-    PackedFunction::new(&Function {
-        generics,
-        parameters: whole.parameters,
-        result: whole.result,
-        variables: List::empty(),
-        entry: whole.entry,
-        body: body.as_body(),
+
+    let program = Program {
+        crates: crates.as_slice(),
+        hints: &hints,
+        assembly: &[],
+        main,
+        limits,
+        runtime: arguments.runtime(),
+    };
+    let config = config::of_whole_build(arguments);
+    let mut workers = config::workers(arguments, config, pool)?;
+    if arguments.is_arm64 {
+        // The translator takes no wider vectors.
+        for worker in workers.iter_mut() {
+            worker.keep_to_128_bits();
+        }
+    }
+    let built = worded(arguments, backend::build(program, config, &mut workers, pool))?;
+    if arguments.refuses_fallback
+        && let Some(retry) = built.retries.first()
+    {
+        return Err(format!("error: {}", messages::build_error(&retry.error, "main")));
+    }
+    notes::of_build(&built, arguments.wants_notes())?;
+
+    if arguments.target_os == TargetOs::Linux && !arguments.is_arm64 {
+        disk::write_executable(arguments.output, &built.bytes)?;
+        return disk::note(
+            "if `verdict` wrote this file, its proof covers this executable: these are the bytes that it would have written itself",
+        );
+    }
+    target_steps::link_proved(arguments, built.unlinked, pool)?;
+    disk::note(if arguments.is_arm64 {
+        "if `verdict` wrote this file, its proof covers the program and the x86-64 code that this was translated from; no theorem covers \
+         the translation, the runtime and the linker"
+    } else {
+        "if `verdict` wrote this file, its proof covers the program and its code; no theorem covers this target's runtime and linker"
     })
 }

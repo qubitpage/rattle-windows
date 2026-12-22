@@ -372,6 +372,24 @@ for k in range(count):
         if (code >> 8) != 0x38 or code < 0x3850: case(f"o-one{pp}-{code:x}-{tail.hex()}", old(pp, code, 4, x, y, tail), kind=kind)
         if code not in (0x0F5A, 0x0FE6): set_up, m = spot(16); case(f"o-one{pp}-{code:x}-{tail.hex()}-from", set_up, new(pp, code, 4, x, 0, m, tail), kind=kind)
 cases += tables
+# Two ways to the instruction that reads the flags, which each way sets in its own manner. Only what they have in common can be read.
+RESULT, SIGN, EQUAL = [0, 1, 4, 5, 8, 9, 12, 13, 14, 15], [4, 5, 8, 9], [4, 5]
+def setter(kind):
+    d, s, w = pick(), pick(), R.choice([4, 8])
+    if kind == "sub": return R.choice([op(w, 0x3B, d, s), op(w, 0x2B, d, s), op(w, 0x83, 7, d) + b(R.randrange(128))]), RESULT
+    if kind == "add": return op(w, 0x03, d, s), RESULT
+    if kind == "logic": return R.choice([op(w, 0x85, d, s), op(w, 0x23, d, s), op(w, 0x33, d, d), op(w, 0x0B, d, s)]), RESULT
+    if kind == "step": return op(w, 0xFF, R.randrange(2), d), RESULT
+    if kind == "shift": return op(w, 0xC1, R.choice([4, 5, 7]), d) + b(R.randrange(1, 31)), SIGN
+    return b(0xF0) + op(w, 0x1B1, d, (rbx, None, 0, 8 * R.randrange(-100, 100))), EQUAL
+for k in range(count):
+    kinds = ["sub", "add", "logic", "step", "shift", "cas"]
+    for x in range(6):
+        for y in range(6):
+            if x == y: continue
+            (one, a), (two, c) = setter(kinds[x]), setter(kinds[y]); both = [it for it in a if it in c]
+            way = op(8, 0x3B, pick(), pick()) + short(R.choice(CONDITIONS), len(one) + 5) + one + jmp(len(two)) + two
+            case(f"join-{kinds[x]}-{kinds[y]}", way, movs(pick(), number()), cmov(R.choice(both), pick(), pick()), see2(both))
 with open(out, "wb") as f:
     f.write(struct.pack("<I", len(cases)))
     for name, code in cases: f.write(struct.pack("<I", len(code)) + code + struct.pack("<I", len(name)) + name.encode())

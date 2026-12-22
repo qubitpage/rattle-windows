@@ -32,8 +32,8 @@ steps:
   typing THEOREM          type check a theorem's MIR and check how its statics start; a library isn't
                           proved without this, though a verdict does it if it is missing
   verdict THEOREM...      link the theorems, with dependencies first, and compile their MIR
-  compile MIR             compile what `verdict --mir` wrote, for any target, by a backend that no
-                          theorem covers
+  compile MIR             compile what `verdict --mir` wrote, for any target; for x86_64-linux it
+                          writes what the verdict would have written
   test-list ROOT          write each test's id and name, and how it has to end
 
 options:

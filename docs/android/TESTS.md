@@ -42,6 +42,7 @@ The same 466 programs as [for Windows](../windows/TESTS.md#anthropics-test-progr
 
 - 1,282,800 comparisons on Graviton3, on 16 KiB pages and on each phone: **all equal**.
 - 1.7 million more with other random numbers, in an emulator: all equal.
+- 600 more pieces, where a program comes to the same instruction by two ways that set the flags differently, were added after 0.3.0. They are equal in an emulator, in 38,400 comparisons.
 - To check the check, we planted wrong instructions in the translator. It found them.
 
 An instruction that the translator doesn't know is an error when you build, never a guess. None of the 466 programs has one.
