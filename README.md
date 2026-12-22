@@ -1,7 +1,7 @@
 <h1 align="center">Rattle for Windows and Android</h1>
 <p align="center"><b>Write a program in Rattle, get a native Windows <code>.exe</code> or an Android app.</b><br>
 No runtime to install, no Linux layer, no DLLs of ours.</p>
-<p align="center"><a href="https://qubitpage.com/downloads/rattle-windows/rattle-windows-kit.tar.xz">Download</a> · <a href="windows-kit/GUIDE.md">Windows guide</a> · <a href="android-kit/GUIDE.md">Android guide</a> · <a href="windows-kit/examples">Examples</a> · Test results: <a href="docs/windows/TESTS.md">Windows</a>, <a href="docs/android/TESTS.md">Android</a> · <a href="https://qubitpage.com/rattle-windows">qubitpage.com</a></p>
+<p align="center"><a href="https://qubitpage.com/downloads/rattle-windows/rattle-windows-kit.tar.xz">Download</a> · <a href="windows-kit/GUIDE.md">Windows guide</a> · <a href="android-kit/GUIDE.md">Android guide</a> · <a href="windows-kit/examples">Examples</a> · Test results: <a href="docs/windows/TESTS.md">Windows</a>, <a href="docs/android/TESTS.md">Android</a> · <a href="https://qubitpage.com/rattle-windows">qubitpage.com</a> · For AI assistants: <a href="llms.txt">llms.txt</a></p>
 
 > [!IMPORTANT]
 > **An unofficial fork of [anthropics/rattle](https://github.com/anthropics/rattle).** Anthropic's Rattle makes programs for x86-64 Linux only. This fork adds Windows, and Android and Linux on ARM64. It is not affiliated with or endorsed by Anthropic; please report problems with these ports [here](https://github.com/qubitpage/rattle-windows/issues), not to them. Anthropic's own README is in [README-ANTHROPIC.md](README-ANTHROPIC.md).

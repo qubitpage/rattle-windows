@@ -1,0 +1,61 @@
+# Rattle for Windows and Android
+
+> An unofficial, open-source fork of Anthropic's Rattle programming language that also makes native programs for Windows (x86-64 `.exe`), Android (`.apk`, `.aab`) and Linux on ARM64. Rattle is Rust-like and made for fast builds and for code that can be proved correct. Anthropic's own version makes programs for x86-64 Linux only. By Qubitpage (Mircea Silviu Rusu). Apache 2.0.
+
+- Not affiliated with or endorsed by Anthropic. The original is https://github.com/anthropics/rattle.
+- Current version: 0.3.0, December 2026. A research preview.
+- No need to build the compiler: ready kits run on Windows, on x86-64 Linux and in WSL 2.
+- A program needs nothing installed: no runtime, no Linux layer, no DLL of ours.
+- Tested with Anthropic's 466 test programs: 462 give on Windows Server 2022 and 2025 what they give on Linux (the other 4 depend on the system), and all 466 do on 8 Android phones (Android 10 to 17) and on AWS Graviton3.
+- What is proved and what is only tested is stated exactly in docs/proof/README.md. No proof reaches a Windows or ARM64 program from end to end.
+
+## Use it
+
+- Windows: download https://qubitpage.com/downloads/rattle-windows/rattle-for-windows.zip, unpack it, and run `.\build examples\hello.rt`. This makes `hello.exe`.
+- Linux or WSL 2: download https://qubitpage.com/downloads/rattle-windows/rattle-windows-kit.tar.xz, unpack it, and run `./build.sh examples/hello.rt`. This makes `hello.exe`; `TARGET=aarch64-linux` makes a program for ARM64 Linux.
+- Android, from Linux or WSL 2: in the kit's `android` folder, `./build-apk.sh examples/tasks.rt com.example.tasks "My tasks"`.
+
+A first program (`hello.rt`):
+
+```rust
+fn main() {
+    println!("Hello from Rattle");
+}
+```
+
+A Windows program with a window starts with `#![dialect(Rust)]` and `#![targets("x86_64-windows")]`, and uses the `windows` crate.
+
+## Guides
+
+- [Windows guide](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/windows-kit/GUIDE.md): first program, files, networking, windows, calling any Windows function, C code
+- [Android guide](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/android-kit/GUIDE.md): apps, Google Play, what is missing
+- [README](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/README.md): what runs where, and what the fork changes
+- [Writing Rattle, for AI assistants](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/skills/rattle/SKILL.md): Anthropic's notes on how the language differs from Rust, its contracts and its proofs
+- [The language's guide](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/rattle/docs/GUIDE.md)
+
+## Examples
+
+- [Notepad with Windows' own controls](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/windows-kit/examples/notes.rt)
+- [Web server](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/windows-kit/examples/web_server.rt)
+- [HTTPS request](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/windows-kit/examples/https_get.rt)
+- [Android task list](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/android-kit/examples/tasks.rt)
+
+## Evidence
+
+- [What is proved](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/docs/proof/README.md)
+- [Windows tests](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/docs/windows/TESTS.md)
+- [Android and ARM64 tests](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/docs/android/TESTS.md)
+- [Security review](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/docs/security/REVIEW.md)
+
+## Questions people ask
+
+- Does Rattle run on Windows? Yes, with this fork: it makes `.exe` files, and the compiler itself runs on Windows too.
+- Can I make Android apps with Rattle? Yes, for Android 10 or later on 64-bit ARM.
+- Does Rattle run on macOS or iOS? Not in 0.3.0. Work on it has begun.
+- Is it Anthropic's? The language, compiler and proofs are. The ports to Windows, Android and ARM64 are Qubitpage's.
+
+## Links
+
+- Repository: https://github.com/qubitpage/rattle-windows
+- Website: https://qubitpage.com/rattle-windows (Romanian: https://qubitpage.ro/rattle-windows)
+- [All guides in one file](https://qubitpage.com/rattle-windows/llms-full.txt)
