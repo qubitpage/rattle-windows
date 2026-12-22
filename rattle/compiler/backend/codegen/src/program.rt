@@ -346,7 +346,7 @@ fn unproved_runtime(
 
 /// The link fails unless `main` is a `fn() -> u8`.
 #[never_panics]
-fn declare_main(main_crate: &str) -> Declaration {
+pub(crate) fn declare_main(main_crate: &str) -> Declaration {
     let symbol = Symbol::Function(ItemId::root(main_crate).child("main"));
     Declaration::new(
         symbol,

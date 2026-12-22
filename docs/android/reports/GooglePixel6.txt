@@ -1,0 +1,50 @@
+phone: Google Pixel 6, Android 12, arm64-v8a,armeabi-v7a,armeabi
+kernel: 5.10.66-android12-9-00001-g51e133b6e4eb-ab8103786 aarch64, pages of 4096 bytes, processor: Google Tensor
+12750 cases, 60 states each
+instructions: every result is the same as on x86-64
+programs:
+same: 466, different: 0
+soak: 10595 rounds in 45 s, 0 failures
+races:
+message passing: 25690112 races, 2094106 of them close, 0 forbidden results
+store buffering: 20283392 races, 20283392 of them close, 0 forbidden results
+load buffering: 28278784 races, 26077350 of them close, 0 forbidden results
+speed:
+fib 9227465 122 ms
+map 100003 26 ms
+sort 143065591094790 50 ms
+sum 16.002164 18 ms
+
+The apps, in a second session:
+phone: Google Pixel 6, Android 12, arm64-v8a,armeabi-v7a,armeabi
+kernel: 5.10.43-android12-9-00007-g9771767708df-ab8009062 aarch64, pages of 4096 bytes, processor: Google Tensor
+app tasks: crashes of the host: 0
+page shown: Tasks
+page shown: Tasks
+page shown: Tasks
+page shown: Tasks
+app phone: crashes of the host: 0
+Hello from Rattle
+folder: /data/data/com.qubitpage.rattle.phone/files
+17984 primes below 200000, by 8 threads in 24 ms
+started 1 times
+Type words, and I count them. An empty line ends the program.
+{"one": 2, "two": 1}
+the phone's own network: 2 received
+app sandbox: crashes of the host: 0
+Seccomp: 2
+ok the sandbox's filter
+ok files
+ok threads
+ok time
+ok memory
+ok packets
+ok names and the web
+next is a panic
+panicked at /home/ubuntu/rattle-test/arm/ak/sandbox.rt:123:20:
+index out of bounds
+the program ended with 132
+app soak: crashes of the host: 0
+5070 rounds in 20 s, 0 failures
+the program ended with 0
+done

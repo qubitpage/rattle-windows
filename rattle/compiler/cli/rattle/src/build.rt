@@ -92,6 +92,9 @@ fn build_listed<'a>(
             let own = specialize(arguments, &build, policy, pool)?;
             link(arguments, own, build, pool)?;
         }
+        Generator::Optimizing if arguments.is_arm64 => {
+            return Err(String::from("error: `-O3` doesn't support `--target aarch64-linux` yet"));
+        }
         Generator::Optimizing if arguments.target_os == TargetOs::Windows => {
             return Err(String::from("error: `-O3` doesn't support `--target x86_64-windows` yet"));
         }

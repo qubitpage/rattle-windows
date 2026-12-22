@@ -54,6 +54,7 @@ pub fn start(
     tables: u64,
     reserve: i32,
     fills: &Fills,
+    limits_threads: bool,
 ) -> Code
     requires few { spec.AreFew fills.now.ids fills.now.holes }
     ensures {
@@ -66,7 +67,7 @@ pub fn start(
     asm.emit(Mov(Rbx, Reg(Rsp)));
     launch::find_top(&mut asm);
     inputs::record_bounds(&mut asm);
-    run_program(&mut asm, has_clock, main, stack, tables, reserve, fills);
+    run_program(&mut asm, has_clock, main, stack, tables, reserve, fills, limits_threads);
     asm.finish_short()
 }
 
@@ -88,7 +89,7 @@ pub fn start_hosted(
     launch::find_top(&mut asm);
     inputs::copy_strings(&mut asm);
     inputs::record_bounds(&mut asm);
-    run_program(&mut asm, has_clock, main, stack, tables, reserve, fills);
+    run_program(&mut asm, has_clock, main, stack, tables, reserve, fills, true);
     asm.finish_short()
 }
 
@@ -101,6 +102,7 @@ fn run_program(
     tables: u64,
     reserve: i32,
     fills: &Fills,
+    limits_threads: bool,
 )
     requires few { spec.AreFew fills.now.ids fills.now.holes }
     ensures appends {
@@ -120,7 +122,9 @@ fn run_program(
     launch::pick_most(asm, stack);
     launch::ask_for_limit(asm);
     launch::pick_sizes(asm);
-    launch::limit_threads(asm);
+    if limits_threads {
+        launch::limit_threads(asm);
+    }
     launch::claim_stack(asm, reserve, to_failed);
     record_settings(asm, tables);
     run_main(asm, main, reserve, fills);
@@ -214,7 +218,7 @@ fn fill_in_pointer(asm: &mut Assembler)
 /// `fn(entry: fn(*mut u8), argument: *mut u8, size: u64) -> bool`, which is false if Linux refuses.
 /// `size` is the stack's, in bytes, and 0 means the default. The entry can't be a stand-in for a
 /// descriptor that isn't built yet.
-pub fn spawn(reserve: i32) -> Code
+pub fn spawn(reserve: i32, end: Option<Symbol>) -> Code
     ensures { Meets result (spec.SpawnCode reserve) }
 {
     let mut asm = Assembler::new();
@@ -262,7 +266,7 @@ pub fn spawn(reserve: i32) -> Code
     asm.emit(Ret);
 
     asm.bind(child);
-    run_child(&mut asm, reserve);
+    run_child(&mut asm, reserve, end);
 
     asm.finish_short()
 }
@@ -297,7 +301,7 @@ fn find_region(asm: &mut Assembler)
     asm.bind(found);
 }
 
-fn run_child(asm: &mut Assembler, reserve: i32)
+fn run_child(asm: &mut Assembler, reserve: i32, end: Option<Symbol>)
     ensures appends { Appends asm.old asm.new (spec.RunsChild reserve) }
     ensures settles { SettlesWithin asm.old asm.new 6144 }
 {
@@ -310,12 +314,15 @@ fn run_child(asm: &mut Assembler, reserve: i32)
     asm.emit(Mov(R10, Reg(R9)));
     asm.emit(Mov(Rax, Mem(at(R10, -8))));
     asm.emit(CallIndirect(Rax));
-    end_child(asm, reserve);
+    end_child(asm, reserve, end);
 }
 
 /// The thread gives up its own stack, and doesn't touch it again before it exits. No signal has a
 /// handler, so Linux doesn't use the stack either. Handlers would have to be blocked first.
-fn end_child(asm: &mut Assembler, reserve: i32)
+///
+/// Where a system call itself needs the stack, `end` is a routine that the thread jumps to: it unmaps the `rsi` bytes at
+/// `rdi`, unless `rsi` is 0, and exits, all in registers.
+fn end_child(asm: &mut Assembler, reserve: i32, end: Option<Symbol>)
     ensures appends { Appends asm.old asm.new (spec.EndsChild reserve) }
     ensures settles { SettlesWithin asm.old asm.new 5120 }
 {
@@ -333,6 +340,14 @@ fn end_child(asm: &mut Assembler, reserve: i32)
 
     asm.bind(not_left);
     asm.emit(Mov(Rsi, Reg(Rsp)));
+    if let Some(routine) = end {
+        find_unmapped(asm, Rbx);
+        asm.refer(Jump, routine);
+        asm.bind(gone);
+        asm.emit(Mov(Rsi, Imm(0)));
+        asm.refer(Jump, routine);
+        return;
+    }
     unmap(asm, Rbx);
     asm.bind(gone);
     asm.emit(Mov(Rdi, Imm(0)));
@@ -395,11 +410,16 @@ fn unmap(asm: &mut Assembler, region: Register)
     ensures appends { Appends asm.old asm.new (spec.UnmapsRegion region) }
     ensures settles { SettlesWithin asm.old asm.new 1024 }
 {
+    find_unmapped(asm, region);
+    linux::call(asm, SYS_MUNMAP);
+}
+
+/// Puts the start of such a region in `rdi`, and its size in `rsi`.
+fn find_unmapped(asm: &mut Assembler, region: Register) {
     asm.emit(Mov(Rdi, Reg(region)));
     load_locals_size(asm);
     asm.emit(Alu(Add, Rsi, Reg(Rcx)));
     asm.emit(Alu(Sub, Rsi, Reg(Rdi)));
-    linux::call(asm, SYS_MUNMAP);
 }
 
 /// Turns the stack's size in `rsi` into its region's, in whole pages. A size beyond the address

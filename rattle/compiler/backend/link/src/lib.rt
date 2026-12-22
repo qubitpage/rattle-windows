@@ -20,6 +20,7 @@ ghost { from Rattle.link.specs.Stubs use as_linked };
 ghost { from RattleLemmas.Results use IfOk, IsOk };
 
 mod align;
+mod arm64;
 mod contents;
 mod elf;
 mod layout;
@@ -33,6 +34,7 @@ mod relink;
 mod section;
 mod stubs;
 
+pub use arm64::link_arm64;
 use base::Name;
 use layout::Layout;
 pub use locals::thread_locals;

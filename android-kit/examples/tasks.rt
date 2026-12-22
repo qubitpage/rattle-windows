@@ -1,0 +1,180 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! A list of tasks for Android. All of it is Rattle: this program keeps the list in a file and serves its own screen, which
+//! the APK's host app shows. The first line that it prints is the address. It also runs on Linux and Windows, in a browser.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux", "x86_64-windows")]
+
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+struct Task {
+    is_done: bool,
+    text: String,
+}
+
+struct Tasks {
+    file: PathBuf,
+    all: Vec<Task>,
+}
+
+impl Tasks {
+    fn load(file: PathBuf) -> Tasks {
+        let mut all = Vec::new();
+        for line in fs::read_to_string(&file).unwrap_or_default().lines() {
+            if let Some((mark, text)) = line.split_once(' ') {
+                all.push(Task { is_done: mark == "x", text: String::from(text) });
+            }
+        }
+        Tasks { file, all }
+    }
+
+    /// Writes a new file and then puts it in the old one's place, so that a crash can't leave half a list.
+    fn save(&self) -> io::Result<()> {
+        let mut text = String::new();
+        for task in &self.all {
+            text.push_str(if task.is_done { "x " } else { "- " });
+            text.push_str(&task.text);
+            text.push('\n');
+        }
+        let new = self.file.with_extension("new");
+        fs::write(&new, text)?;
+        fs::rename(&new, &self.file)
+    }
+
+    fn act(&mut self, action: &str, value: &str) -> io::Result<()> {
+        let index = value.parse::<usize>().ok().filter(|k| *k < self.all.len());
+        match (action, index) {
+            ("add", _) => {
+                let text = value.split_whitespace().collect::<Vec<&str>>().join(" ");
+                if text.is_empty() {
+                    return Ok(());
+                }
+                self.all.push(Task { is_done: false, text });
+            }
+            ("turn", Some(k)) => self.all[k].is_done = !self.all[k].is_done,
+            ("drop", Some(k)) => {
+                self.all.remove(k);
+            }
+            _ => return Ok(()),
+        }
+        self.save()
+    }
+
+    fn page(&self, key: &str) -> String {
+        let left = self.all.iter().filter(|it| !it.is_done).count();
+        let mut rows = String::new();
+        for (k, task) in self.all.iter().enumerate() {
+            let (class, mark) = if task.is_done { ("done", "&#10003;") } else { ("", "") };
+            rows.push_str(&format!(
+                "<li class='{class}'><form method=post action='/{key}/turn'><button class=box name=v value={k} aria-label='Done or not'>{mark}</button></form>\
+                 <span>{}</span><form method=post action='/{key}/drop'><button class=drop name=v value={k} aria-label=Delete>&times;</button></form></li>",
+                escape(&task.text)
+            ));
+        }
+        if rows.is_empty() {
+            rows.push_str("<li class=none>Nothing to do. Add the first task above.</li>");
+        }
+        format!("{HEAD}<h1>Tasks</h1><p class=left>{left} left</p><form class=add method=post action='/{key}/add'>\
+                 <input name=v placeholder='New task' autocomplete=off required><button>Add</button></form><ul>{rows}</ul><footer>Written in Rattle</footer>")
+    }
+}
+
+const HEAD: &str = "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Tasks</title><style>\
+:root{color-scheme:light dark;--back:#f6f7f9;--card:#fff;--ink:#16202c;--soft:#66717f;--line:#dfe3e8;--main:#0b7a6b}\
+@media(prefers-color-scheme:dark){:root{--back:#121214;--card:#1d1f23;--ink:#eceff2;--soft:#98a2ae;--line:#33373d;--main:#5bd1c0}}\
+*{box-sizing:border-box}body{margin:0;padding:20px 16px;max-width:640px;margin:auto;background:var(--back);color:var(--ink);font:17px/1.4 system-ui,sans-serif}\
+h1{margin:4px 0 0;font-size:30px}.left{margin:0 0 16px;color:var(--soft)}form{margin:0}.add{display:flex;gap:8px;margin-bottom:16px}\
+input{flex:1;min-width:0;padding:12px 14px;font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:12px}\
+button{font:inherit;border:0;cursor:pointer}.add button{padding:0 20px;border-radius:12px;background:var(--main);color:var(--back);font-weight:600}\
+ul{list-style:none;margin:0;padding:0;background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden}\
+li{display:flex;align-items:center;gap:12px;padding:10px 14px;border-top:1px solid var(--line)}li:first-child{border:0}li span{flex:1;overflow-wrap:anywhere}\
+li form{display:flex}.box{width:28px;height:28px;border-radius:9px;border:2px solid var(--main);background:none;color:var(--main);font-weight:700;line-height:1;padding:0}\
+.drop{width:40px;height:40px;background:none;color:var(--soft);font-size:24px}.done span{text-decoration:line-through;color:var(--soft)}\
+.none{color:var(--soft)}footer{margin-top:18px;text-align:center;color:var(--soft);font-size:14px}</style>";
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\'', "&#39;").replace('"', "&quot;")
+}
+
+/// The value of a form with one field, `v=...`.
+fn field(body: &[u8]) -> String {
+    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let (mut out, mut at) = (Vec::new(), 2);
+    while at < body.len() {
+        match body[at] {
+            b'+' => out.push(b' '),
+            b'%' if at + 2 < body.len() => {
+                if let (Some(high), Some(low)) = (digit(body[at + 1]), digit(body[at + 2])) {
+                    out.push(high * 16 + low);
+                    at += 2;
+                }
+            }
+            b => out.push(b),
+        }
+        at += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn serve(stream: TcpStream, key: &str, tasks: &Mutex<Tasks>) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut reader = BufReader::new(&stream);
+    let (mut request, mut header, mut size) = (String::new(), String::new(), 0usize);
+    reader.read_line(&mut request)?;
+    while reader.read_line(&mut header)? > 2 {
+        if let Some((name, value)) = header.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                size = value.trim().parse().unwrap_or(0);
+            }
+        }
+        header.clear();
+    }
+    let mut words = request.split(' ');
+    let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+    let mut out = &stream;
+    // Other apps on the phone can reach the port too, but they don't know the key.
+    let action = match path.strip_prefix('/').and_then(|it| it.strip_prefix(key)).and_then(|it| it.strip_prefix('/')) {
+        Some(it) if size <= 10_000 => it,
+        _ => return write!(out, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+    };
+    let mut body = vec![0; size];
+    reader.read_exact(&mut body)?;
+    let mut tasks = tasks.lock().unwrap();
+    if method == "POST" {
+        tasks.act(action, &field(&body))?;
+        return write!(out, "HTTP/1.1 303 See Other\r\nLocation: /{key}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    }
+    let page = tasks.page(key);
+    write!(out, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len())
+}
+
+fn random_key() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn main() -> io::Result<()> {
+    let folder = PathBuf::from(env::var("HOME").unwrap_or_else(|_| String::from(".")));
+    let tasks = Arc::new(Mutex::new(Tasks::load(folder.join("tasks.txt"))));
+    let key = Arc::new(random_key()?);
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    println!("http://{}/{}/", listener.local_addr()?, key);
+    for stream in listener.incoming() {
+        let (stream, tasks, key) = (stream?, Arc::clone(&tasks), Arc::clone(&key));
+        thread::spawn(move || {
+            // A visitor who leaves early is no concern of the others.
+            let _ = serve(stream, &key, &tasks);
+        });
+    }
+    Ok(())
+}

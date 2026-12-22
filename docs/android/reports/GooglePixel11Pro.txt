@@ -1,0 +1,50 @@
+phone: Google Pixel 11 Pro, Android 17, arm64-v8a
+kernel: 6.12.69-android16-6-g5c5f2fea42dd-ab15835541-4k aarch64, pages of 4096 bytes, processor: Google Tensor G6
+12750 cases, 60 states each
+instructions: every result is the same as on x86-64
+programs:
+same: 466, different: 0
+soak: 12446 rounds in 45 s, 0 failures
+races:
+message passing: 11272192 races, 125236 of them close, 0 forbidden results
+store buffering: 11436032 races, 11436032 of them close, 0 forbidden results
+load buffering: 11468800 races, 11445502 of them close, 0 forbidden results
+speed:
+fib 9227465 144 ms
+map 100003 30 ms
+sort 143065591094790 41 ms
+sum 16.002164 13 ms
+
+The apps, in a second session:
+phone: Google Pixel 11 Pro, Android 17, arm64-v8a
+kernel: 6.12.69-android16-6-g5c5f2fea42dd-ab15835541-4k aarch64, pages of 4096 bytes, processor: Google Tensor G6
+app tasks: crashes of the host: 0
+page shown: Tasks
+page shown: Tasks
+page shown: Tasks
+page shown: Tasks
+app phone: crashes of the host: 0
+Hello from Rattle
+folder: /data/data/com.qubitpage.rattle.phone/files
+17984 primes below 200000, by 7 threads in 5 ms
+started 1 times
+Type words, and I count them. An empty line ends the program.
+{"one": 2, "two": 1}
+the phone's own network: 2 received
+app sandbox: crashes of the host: 0
+Seccomp: 2
+ok the sandbox's filter
+ok files
+ok threads
+ok time
+ok memory
+ok packets
+panicked at /home/ubuntu/rattle-test/arm/ak/sandbox.rt:123:20:
+index out of bounds
+ok names and the web
+next is a panic
+the program ended with 132
+app soak: crashes of the host: 0
+10580 rounds in 20 s, 0 failures
+the program ended with 0
+done

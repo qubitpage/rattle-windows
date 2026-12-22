@@ -1,0 +1,291 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! Turns the x86-64 code of the baseline and quick generators and of the runtime into ARM64 code, a function at a time,
+//! before linking. Those write only some forms of instruction, and `decode` knows exactly these: anything else is an error
+//! when a program is built, and never a guess.
+//!
+//! - Every x86 register has an ARM64 register of its own. `rsp` is an ordinary one (x28), as ARM64's own stack pointer
+//!   has to stay a multiple of 16. A call pushes its return address there, as on x86.
+//! - A subtraction leaves the carry the other way around on ARM64. `known` finds what set the flags wherever they are read,
+//!   along every way there, and `needed` finds where nothing reads them.
+//! - x86 never lets another thread see two loads or two stores in another order than the program's. ARM64 does. In the
+//!   runtime's code (`is_shared`) there is a barrier after each load and before each store, but for those by `rsp` and
+//!   `rbp`, which are the thread's own. In a program's code only atomic operations may race. Both generators load an atomic
+//!   into `rax`; the quick one stores it from `rax`, and the baseline one by `mov [rdi], rsi`. So the barriers are there.
+//! - A reference to another item is a word in the code with the distance, which the linker fills in.
+//!
+//! No theorem covers this.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+pub mod blob;
+mod decode;
+mod emit;
+mod vectors;
+
+use decode::{Inst, Operand, decode};
+use emit::{Emitter, Flags};
+
+/// `mov x28, sp`: what a program does before its translated start.
+pub const FIRST_INSTRUCTION: u32 = 0x9100_03fc;
+
+/// A thread's last code: it unmaps the `rsi` bytes at `rdi`, unless that is 0, and exits. It uses no stack, as that may be
+/// what it unmaps, or another thread's by now.
+pub fn end_thread() -> Vec<u8> {
+    let code: [u32; 9] = [
+        0xb400_00a3, // cbz x3, to the exit
+        0xaa04_03e0, // mov x0, x4
+        0xaa03_03e1, // mov x1, x3
+        0xd280_1ae8, // mov x8, #215: munmap
+        0xd400_0001, // svc #0
+        0xd280_0000, // mov x0, #0
+        0xd280_0ba8, // mov x8, #93: exit
+        0xd400_0001, // svc #0
+        0,
+    ];
+    let mut bytes = Vec::new();
+    for word in &code {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes
+}
+
+/// A reference in the x86 code: where it is, and whether it loads an address (7 bytes) or is the word of a jump or a call.
+#[derive(Clone, Copy)]
+pub struct Reference {
+    pub offset: u32,
+    pub is_address: bool,
+}
+
+pub struct Translated {
+    pub bytes: Vec<u8>,
+    /// Where each reference's word is, in the order of the references. It holds the target's address less its own.
+    pub words: Vec<u32>,
+}
+
+fn describe(bytes: &[u8], at: usize) -> String {
+    let mut text = format!("at {}:", at);
+    for b in bytes[at..].iter().take(12) {
+        text.push_str(&format!(" {:02x}", b));
+    }
+    text
+}
+
+pub fn translate(bytes: &[u8], references: &[Reference], is_shared: bool) -> Result<Translated, String> {
+    // Every instruction's place, first.
+    let mut insts: Vec<(usize, Inst)> = Vec::new();
+    let mut at = 0;
+    let mut next = 0;
+    while at < bytes.len() {
+        let (inst, size) = match decode(&bytes[at..]) {
+            Some(it) => it,
+            None => return Err(describe(bytes, at)),
+        };
+        let mut inst = inst;
+        // A reference is the end of its instruction.
+        if next < references.len() {
+            let r = references[next];
+            let end = r.offset as usize + if r.is_address { 7 } else { 4 };
+            if end <= at + size {
+                if end != at + size {
+                    return Err(format!("a reference inside an instruction {}", describe(bytes, at)));
+                }
+                inst = match inst {
+                    Inst::Jump(_) => Inst::JumpTo(next),
+                    Inst::JumpIf(c, _) => Inst::JumpIfTo(c, next),
+                    Inst::Call(_) => Inst::CallTo(next),
+                    Inst::LoadAddress(r, _) => Inst::LoadAddressOf(r, next),
+                    _ => return Err(format!("a reference in another instruction {}", describe(bytes, at))),
+                };
+                next += 1;
+            }
+        }
+        insts.push((at, inst));
+        at += size;
+    }
+    if next != references.len() {
+        return Err(String::from("a reference in no instruction"));
+    }
+    let end = bytes.len();
+    let after = |insts: &Vec<(usize, Inst)>, k: usize| if k + 1 < insts.len() { insts[k + 1].0 } else { end };
+
+    // Where each jump leads, by the instruction's index.
+    let mut index_at = vec![u32::MAX; end + 1];
+    for (k, (at, _)) in insts.iter().enumerate() {
+        index_at[*at] = k as u32;
+    }
+    index_at[end] = insts.len() as u32;
+    let mut leads = vec![NOWHERE; insts.len()];
+    let mut is_target = vec![false; insts.len() + 1];
+    for k in 0..insts.len() {
+        let distance = match insts[k].1 {
+            Inst::Jump(d) | Inst::JumpIf(_, d) | Inst::Call(d) | Inst::LoadAddress(_, d) => d,
+            _ => continue,
+        };
+        let to = after(&insts, k) as i64 + distance as i64;
+        if to < 0 || to > end as i64 || index_at[to as usize] == u32::MAX {
+            return Err(format!("a jump out of the code or into an instruction {}", describe(bytes, insts[k].0)));
+        }
+        is_target[index_at[to as usize] as usize] = true;
+        if let Inst::Jump(_) | Inst::JumpIf(_, _) = insts[k].1 {
+            leads[k] = index_at[to as usize];
+        }
+    }
+
+    // A jump table's entries are jumps of 5 bytes, and here of 4.
+    for k in 2..insts.len() {
+        if let Inst::JumpBy(0) = insts[k].1 {
+            match (insts[k - 2].1, insts[k - 1].1) {
+                (Inst::ImulBy(w, r, from, 5), Inst::Alu(0, _, _, _)) => insts[k - 2].1 = Inst::ImulBy(w, r, from, 4),
+                (Inst::LoadAddress(table, _), Inst::Alu(0, 8, 0, Operand::Reg(added))) if table == added => insts[k - 1].1 = Inst::AddEntry(table),
+                (_, Inst::Alu(0, ..)) => return Err(format!("another form of table {}", describe(bytes, insts[k].0))),
+                _ => {}
+            }
+        }
+    }
+    // A constant that a vector is loaded with is read from the instruction before, which puts it in `rax`.
+    for k in 0..insts.len() {
+        if let Inst::SpreadNear(width, _, distance) = insts[k].1 {
+            let is_there = k > 0
+                && matches!(insts[k - 1].1, Inst::Mov(_, 0, Operand::Imm(_)))
+                && after(&insts, k) as i64 + distance as i64 == insts[k].0 as i64 - width as i64;
+            if !is_there {
+                return Err(format!("a constant in the code {}", describe(bytes, insts[k].0)));
+            }
+        }
+    }
+
+    let needed = needed(&insts, &leads);
+    let known = known(&insts, &leads, &is_target);
+    // No instruction becomes more than 16 times as long.
+    let mut out = Emitter::new(references.len(), is_shared, end < 1 << 16);
+    let mut places = vec![u32::MAX; end + 1];
+    for k in 0..insts.len() {
+        let (at, inst) = insts[k];
+        out.flags = known[k];
+        places[at] = out.here();
+        if let Err(why) = out.inst(&inst, after(&insts, k), needed[k + 1]) {
+            return Err(format!("{} {}", why, describe(bytes, at)));
+        }
+    }
+    places[end] = out.here();
+    out.finish(&places)
+}
+
+const NOWHERE: u32 = u32::MAX;
+
+/// What an instruction does to the flags.
+enum Effect {
+    Keeps,
+    Sets(Flags),
+}
+
+fn effect(inst: &Inst) -> Effect {
+    use Effect::{Keeps, Sets};
+    match *inst {
+        Inst::Alu(op, ..) | Inst::AluTo(op, ..) => Sets(match op {
+            0 | 2 => Flags::Add,
+            3 | 5 | 7 => Flags::Sub,
+            _ => Flags::Logic,
+        }),
+        Inst::Test(..) => Sets(Flags::Logic),
+        Inst::ShiftBy(_, _, _, 0) => Keeps,
+        Inst::ShiftBy(4 | 5 | 7, ..) => Sets(Flags::Sign),
+        Inst::Imul(..) | Inst::ImulBy(..) | Inst::Wide(4 | 5, ..) => Sets(Flags::Product),
+        Inst::CompareSwap(..) => Sets(Flags::Equality),
+        Inst::Compare(..) => Sets(Flags::Float),
+        Inst::ShiftBy(..)
+        | Inst::Shift(..)
+        | Inst::Wide(..)
+        | Inst::Bits(..)
+        | Inst::LockedAdd(..)
+        | Inst::AddEntry(_)
+        | Inst::Call(_)
+        | Inst::CallTo(_)
+        | Inst::CallBy(_)
+        | Inst::CallIn(_) => Sets(Flags::Unknown),
+        _ => Keeps,
+    }
+}
+
+fn reads(inst: &Inst) -> bool {
+    matches!(inst, Inst::Set(..) | Inst::Cmov(..) | Inst::JumpIf(..) | Inst::JumpIfTo(..) | Inst::Alu(2 | 3, ..) | Inst::AluTo(2 | 3, ..))
+}
+
+/// Whether the next instruction follows.
+fn goes_on(inst: &Inst) -> bool {
+    !matches!(inst, Inst::Jump(_) | Inst::JumpTo(_) | Inst::JumpBy(_) | Inst::Ret | Inst::Illegal | Inst::Trap)
+}
+
+/// Whether something reads the flags as they are before each instruction, and at the end.
+fn needed(insts: &[(usize, Inst)], leads: &[u32]) -> Vec<bool> {
+    let mut needed = vec![false; insts.len() + 1];
+    loop {
+        let mut has_changed = false;
+        for k in (0..insts.len()).rev() {
+            let inst = &insts[k].1;
+            let mut is_needed = reads(inst);
+            if !is_needed && matches!(effect(inst), Effect::Keeps) {
+                is_needed = goes_on(inst) && needed[k + 1] || leads[k] != NOWHERE && needed[leads[k] as usize];
+            }
+            if is_needed != needed[k] {
+                needed[k] = is_needed;
+                has_changed = true;
+            }
+        }
+        if !has_changed {
+            return needed;
+        }
+    }
+}
+
+/// What set the flags last, before each instruction. Where ways meet that differ, it is unknown.
+fn known(insts: &[(usize, Inst)], leads: &[u32], is_target: &[bool]) -> Vec<Flags> {
+    let mut known: Vec<Option<Flags>> = vec![None; insts.len() + 1];
+    // A function's start, and what only an address leads to, such as a table's entries.
+    known[0] = Some(Flags::Unknown);
+    let mut is_led_to = vec![false; insts.len() + 1];
+    for to in leads {
+        if *to != NOWHERE {
+            is_led_to[*to as usize] = true;
+        }
+    }
+    for k in 0..insts.len() {
+        if !is_led_to[k] && (is_target[k] || k > 0 && !goes_on(&insts[k - 1].1)) {
+            known[k] = Some(Flags::Unknown);
+        }
+    }
+    fn meet(known: &mut Option<Flags>, flags: Flags) -> bool {
+        let new = match *known {
+            None => flags,
+            Some(old) if old == flags => flags,
+            _ => Flags::Unknown,
+        };
+        let is_new = *known != Some(new);
+        *known = Some(new);
+        is_new
+    }
+    loop {
+        let mut has_changed = false;
+        for k in 0..insts.len() {
+            let Some(before) = known[k] else { continue };
+            let inst = &insts[k].1;
+            let after = match effect(inst) {
+                Effect::Keeps => before,
+                Effect::Sets(it) => it,
+            };
+            if goes_on(inst) {
+                has_changed |= meet(&mut known[k + 1], after);
+            }
+            if leads[k] != NOWHERE {
+                has_changed |= meet(&mut known[leads[k] as usize], after);
+            }
+        }
+        if !has_changed {
+            break;
+        }
+    }
+    known.into_iter().map(|it| it.unwrap_or(Flags::Unknown)).collect()
+}

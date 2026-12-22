@@ -13,7 +13,7 @@ $env:RATTLE_TEST='value 7'; $o=& "$Folder\everyday.exe" 'two words' 'căsuță';
 & "$Folder\exit42.exe"; Say 'exit status' ($LASTEXITCODE -eq 42)
 $o=& "$Folder\run_program.exe" cmd /c exit 7; Say 'run_program' ($LASTEXITCODE -eq 7) $o
 $o=& "$Folder\https_get.exe" example.com /; Say 'https_get example.com' ($LASTEXITCODE -eq 0 -and ($o -join '') -match 'Example Domain') $o[0]
-$o=& "$Folder\https_get.exe" expired.badssl.com / 2>&1; Say 'https_get refuses an expired certificate' ($LASTEXITCODE -eq 1) $o
+$o=& "$Folder\https_get.exe" expired.badssl.com / 2>&1; Say 'https_get refuses an expired certificate' ($LASTEXITCODE -eq 1 -and "$o" -match '12175') $o
 $p=Start-Process "$Folder\web_server.exe" 8123 -PassThru -NoNewWindow; $null=$p.Handle; Start-Sleep 2
 $good=0; $c=New-Object Net.WebClient; 1..2000 | %{ try { if($c.DownloadString('http://127.0.0.1:8123/') -match 'Hello from Rattle'){$good++} } catch {} }
 Say 'web_server: 2,000 visits' ($good -eq 2000) $good

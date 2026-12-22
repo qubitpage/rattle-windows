@@ -1,0 +1,970 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes ARM64 instructions that do what one of x86's does.
+
+use crate::Translated;
+use crate::decode::{Address, Inst, NONE, Operand, Reg};
+
+/// What set the flags last, and so what they mean.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Flags {
+    Unknown,
+    /// A subtraction: x86's carry is the opposite of ARM64's.
+    Sub,
+    /// An addition: the carry is the same.
+    Add,
+    /// And, or, xor: no carry and no overflow.
+    Logic,
+    /// `fcmp`.
+    Float,
+    /// Only equal or not.
+    Equality,
+    /// Only equal or not, and the sign.
+    Sign,
+    /// `ne` after a multiplication whose result doesn't fit.
+    Product,
+}
+
+/// x86's 16 registers, in the order of their numbers. x18 is the system's on Android, and x9 to x17 are for scratch.
+const REGISTERS: [u32; 16] = [0, 1, 2, 19, 28, 29, 3, 4, 5, 6, 7, 8, 20, 21, 22, 23];
+
+const RAX: Reg = 0;
+const RCX: Reg = 1;
+const RDX: Reg = 2;
+const RSP: Reg = 4;
+const RBP: Reg = 5;
+const RSI: Reg = 6;
+const RDI: Reg = 7;
+const SP: u32 = 28;
+const ZERO: u32 = 31;
+
+/// `dmb ishld`: every load before it comes before every load and store after it.
+const LOADS_FIRST: u32 = 0xd503_39bf;
+
+// Conditions of ARM64.
+const EQ: u32 = 0;
+const NE: u32 = 1;
+const CS: u32 = 2;
+const CC: u32 = 3;
+const MI: u32 = 4;
+const PL: u32 = 5;
+const VS: u32 = 6;
+const VC: u32 = 7;
+const HI: u32 = 8;
+const LS: u32 = 9;
+const GE: u32 = 10;
+const LT: u32 = 11;
+const GT: u32 = 12;
+const LE: u32 = 13;
+
+/// How to test one of x86's conditions: by one of ARM64's, or by either or neither of two.
+enum Test {
+    One(u32),
+    Either(u32, u32),
+    Neither(u32, u32),
+}
+
+enum Fix {
+    /// `b`, to this x86 place.
+    Branch(usize),
+    /// `b` with a condition.
+    If(usize, u32),
+    /// `bl`.
+    Call(usize),
+    /// `adr`, to the word of a reference.
+    Word(usize, u32),
+    /// `adr`, to this x86 place.
+    Near(usize, u32),
+}
+
+pub struct Emitter {
+    pub(crate) out: Vec<u32>,
+    pub flags: Flags,
+    fixes: Vec<(usize, Fix)>,
+    words: Vec<u32>,
+    /// Whether any access may be one that other threads count on. If not, only the two forms of an atomic one are.
+    is_shared: bool,
+    /// Whether a branch with a condition reaches all of the code.
+    is_short: bool,
+}
+
+fn x(r: Reg) -> u32 {
+    REGISTERS[r as usize & 15]
+}
+
+/// Whether it is on the thread's own stack, in the runtime's code.
+fn is_own(a: Address) -> bool {
+    a.base == RSP || a.base == RBP
+}
+
+fn size_code(width: u8) -> u32 {
+    match width {
+        1 => 0,
+        2 => 1,
+        4 => 2,
+        _ => 3,
+    }
+}
+
+impl Emitter {
+    pub fn new(references: usize, is_shared: bool, is_short: bool) -> Emitter {
+        Emitter { out: Vec::new(), flags: Flags::Unknown, fixes: Vec::new(), words: vec![0; references], is_shared, is_short }
+    }
+
+    pub fn here(&self) -> u32 {
+        self.out.len() as u32 * 4
+    }
+
+    pub fn finish(mut self, places: &[u32]) -> Result<Translated, String> {
+        let code = self.out.len();
+        self.out.resize(code + self.words.len(), 0);
+        for (at, fix) in &self.fixes {
+            let (to, condition, r) = match fix {
+                Fix::Word(reference, r) => {
+                    let place = code + *reference;
+                    let distance = (place - *at) as i32 * 4;
+                    if distance >= 1 << 20 {
+                        return Err(String::from("a function that is too large"));
+                    }
+                    self.out[*at] = adr(*r, distance);
+                    // This tells the linker where the code is, until it fills in the word.
+                    self.out[place] = distance as u32;
+                    self.words[*reference] = place as u32 * 4;
+                    continue;
+                }
+                Fix::Branch(to) => (*to, None, None),
+                Fix::Call(to) => (*to, None, None),
+                Fix::If(to, c) => (*to, Some(*c), None),
+                Fix::Near(to, r) => (*to, None, Some(*r)),
+            };
+            if places[to] == u32::MAX {
+                return Err(String::from("a jump into an instruction"));
+            }
+            let distance = places[to] as i64 - *at as i64 * 4;
+            if let Some(c) = condition {
+                if distance < -(1 << 20) || distance >= 1 << 20 {
+                    return Err(String::from("a branch too far"));
+                }
+                self.out[*at] = 0x5400_0000 | ((distance >> 2) as u32 & 0x7ffff) << 5 | c;
+                continue;
+            }
+            match r {
+                None => {
+                    if distance < -(1 << 27) || distance >= 1 << 27 {
+                        return Err(String::from("a jump too far"));
+                    }
+                    let op = if let Fix::Call(_) = fix { 0x9400_0000 } else { 0x1400_0000 };
+                    self.out[*at] = op | (distance >> 2) as u32 & 0x3ff_ffff;
+                }
+                Some(r) => {
+                    if distance < -(1 << 20) || distance >= 1 << 20 {
+                        return Err(String::from("an address too far"));
+                    }
+                    self.out[*at] = adr(r, distance as i32);
+                }
+            }
+        }
+        let mut bytes = Vec::with_capacity(self.out.len() * 4);
+        for w in &self.out {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        Ok(Translated { bytes, words: self.words })
+    }
+
+    pub(crate) fn put(&mut self, word: u32) {
+        self.out.push(word);
+    }
+
+    /// An instruction with three registers.
+    pub(crate) fn three(&mut self, op: u32, d: u32, n: u32, m: u32) {
+        self.put(op | m << 16 | n << 5 | d);
+    }
+
+    /// The same on 8 bytes or on 4, which clears the rest of the result.
+    fn sized(&mut self, op: u32, w: u8, d: u32, n: u32, m: u32) {
+        self.three(if w == 8 { op } else { op & 0x7fff_ffff }, d, n, m);
+    }
+
+    fn copy(&mut self, d: u32, from: u32) {
+        if d != from {
+            self.three(0xaa00_0000, d, ZERO, from);
+        }
+    }
+
+    /// Clears the rest, too.
+    fn copy_low(&mut self, d: u32, from: u32) {
+        self.three(0x2a00_0000, d, ZERO, from);
+    }
+
+    pub(crate) fn number(&mut self, d: u32, n: i64) {
+        let bits = n as u64;
+        let part = |k: u32| (bits >> (16 * k)) as u32 & 0xffff;
+        let ones = (0..4).filter(|k| part(*k) == 0xffff).count();
+        let zeros = (0..4).filter(|k| part(*k) == 0).count();
+        let is_inverted = ones > zeros;
+        let skipped = if is_inverted { 0xffff } else { 0 };
+        let mut has_first = false;
+        for k in 0..4 {
+            if part(k) == skipped {
+                continue;
+            }
+            let op = if has_first {
+                0xf280_0000 // movk
+            } else if is_inverted {
+                0x9280_0000 // movn
+            } else {
+                0xd280_0000 // movz
+            };
+            let value = if !has_first && is_inverted { part(k) ^ 0xffff } else { part(k) };
+            self.put(op | k << 21 | value << 5 | d);
+            has_first = true;
+        }
+        if !has_first {
+            self.put(if is_inverted { 0x9280_0000 | d } else { 0xd280_0000 | d });
+        }
+    }
+
+    /// d = n + offset, with no flag. It may use x16, which can be `d` and not `n`.
+    fn add(&mut self, d: u32, n: u32, offset: i64) {
+        if offset == 0 {
+            self.copy(d, n);
+        } else if offset > 0 && offset < 4096 {
+            self.put(0x9100_0000 | (offset as u32) << 10 | n << 5 | d);
+        } else if offset < 0 && offset > -4096 {
+            self.put(0xd100_0000 | ((-offset) as u32) << 10 | n << 5 | d);
+        } else {
+            self.number(16, offset);
+            self.three(0x8b00_0000, d, n, 16);
+        }
+    }
+
+    /// d = the address, with no flag. It may use x16.
+    fn lea(&mut self, d: u32, a: Address) {
+        let mut base = x(a.base);
+        if a.index != NONE {
+            // It may be the other's register, but both are read first.
+            self.put(0x8b00_0000 | x(a.index) << 16 | (a.scale as u32) << 10 | base << 5 | d);
+            base = d;
+        }
+        if base == 16 {
+            // Its number can't go in x16.
+            self.number(15, a.offset as i64);
+            self.three(0x8b00_0000, d, 16, 15);
+        } else {
+            self.add(d, base, a.offset as i64);
+        }
+    }
+
+    /// Loads (1, or 2 to 8 bytes with the sign) or stores (0) `t`, a general register or a vector's. It may use x15 and x16.
+    fn memory(&mut self, kind: u32, is_vector: bool, width: u8, a: Address, t: u32) {
+        let (size, kind, log) = match width {
+            1 => (0, kind, 0),
+            2 => (1, kind, 1),
+            4 => (2, kind, 2),
+            8 => (3, kind, 3),
+            _ => (0, kind + 2, 4),
+        };
+        let op = 0x3800_0000 | size << 30 | (is_vector as u32) << 26 | kind << 22;
+        let mut base = x(a.base);
+        if a.index != NONE {
+            if a.offset == 0 && (a.scale == 0 || a.scale as u32 == log) {
+                self.put(op | 0x20_6800 | x(a.index) << 16 | ((a.scale != 0) as u32) << 12 | base << 5 | t);
+                return;
+            }
+            self.put(0x8b00_0000 | x(a.index) << 16 | (a.scale as u32) << 10 | base << 5 | 15);
+            base = 15;
+        }
+        let unit = 1i32 << log;
+        if a.offset >= 0 && a.offset % unit == 0 && a.offset / unit < 4096 {
+            self.put(op | 0x0100_0000 | ((a.offset / unit) as u32) << 10 | base << 5 | t);
+        } else if a.offset >= -256 && a.offset < 256 {
+            self.put(op | (a.offset as u32 & 0x1ff) << 12 | base << 5 | t);
+        } else {
+            self.add(16, base, a.offset as i64);
+            self.put(op | 0x0100_0000 | 16 << 5 | t);
+        }
+    }
+
+    fn load(&mut self, width: u8, a: Address, t: u32) {
+        self.memory(1, false, width, a, t);
+        self.after_load(a, t == x(RAX));
+    }
+
+    fn store(&mut self, width: u8, a: Address, t: u32) {
+        let is_plain = a.base == RDI && a.offset == 0 && a.index == NONE;
+        self.before_store(a, t == x(RAX) || t == x(RSI) && is_plain);
+        self.memory(0, false, width, a, t);
+    }
+
+    pub(crate) fn load_vector(&mut self, width: u8, a: Address, t: u32) {
+        self.memory(1, true, width, a, t);
+        self.after_load(a, false);
+    }
+
+    fn store_vector(&mut self, width: u8, a: Address, t: u32) {
+        self.before_store(a, false);
+        self.memory(0, true, width, a, t);
+    }
+
+    fn after_load(&mut self, a: Address, may_be_atomic: bool) {
+        if if self.is_shared { !is_own(a) } else { may_be_atomic && a.base != RSP } {
+            self.put(0xd503_39bf); // dmb ishld: before every later load and store
+        }
+    }
+
+    fn before_store(&mut self, a: Address, may_be_atomic: bool) {
+        if self.is_shared {
+            if !is_own(a) {
+                self.put(0xd503_3abf); // dmb ishst
+            }
+        } else if may_be_atomic && a.base != RSP {
+            self.barrier();
+        }
+    }
+
+    fn barrier(&mut self) {
+        self.put(0xd503_3bbf); // dmb ish
+    }
+
+    /// The operand's value, in its register or in `to`.
+    fn value(&mut self, w: u8, from: Operand, to: u32) -> u32 {
+        match from {
+            Operand::Reg(r) => x(r),
+            Operand::Mem(a) => {
+                self.load(w, a, to);
+                to
+            }
+            Operand::Imm(n) => {
+                self.number(to, if w == 8 { n } else { n as u32 as i64 });
+                to
+            }
+        }
+    }
+
+    /// The same for a float or a vector.
+    pub(crate) fn vector(&mut self, width: u8, from: Operand, to: u32) -> u32 {
+        match from {
+            Operand::Mem(a) => {
+                self.load_vector(width, a, to);
+                to
+            }
+            Operand::Reg(v) => v as u32,
+            Operand::Imm(_) => ZERO,
+        }
+    }
+
+    fn test(&self, condition: u8) -> Result<Test, String> {
+        use Test::{Either, Neither, One};
+        let it = match (self.flags, condition) {
+            (Flags::Unknown, _) => return Err(String::from("unknown flags are read")),
+            (Flags::Float, 2) => One(LT),
+            (Flags::Float, 3) => One(GE),
+            (Flags::Float, 4) => Either(EQ, VS),
+            (Flags::Float, 5) => Neither(EQ, VS),
+            (Flags::Float, 6) => One(LE),
+            (Flags::Float, 7) => One(GT),
+            (Flags::Float, 10) => One(VS),
+            (Flags::Float, 11) => One(VC),
+            (Flags::Product, 0 | 2) => One(NE),
+            (Flags::Product, 1 | 3) => One(EQ),
+            (Flags::Float | Flags::Product, _) => return Err(String::from("a condition that these flags don't have")),
+            (_, 4) => One(EQ),
+            (_, 5) => One(NE),
+            (Flags::Equality, _) => return Err(String::from("a condition that these flags don't have")),
+            (_, 8) => One(MI),
+            (_, 9) => One(PL),
+            (Flags::Sign, _) => return Err(String::from("a condition that these flags don't have")),
+            (Flags::Sub, 2) => One(CC),
+            (Flags::Sub, 3) => One(CS),
+            (Flags::Sub, 6) => One(LS),
+            (Flags::Sub, 7) => One(HI),
+            (_, 0) => One(VS),
+            (_, 1) => One(VC),
+            (_, 2) => One(CS),
+            (_, 3) => One(CC),
+            (_, 6) => Either(CS, EQ),
+            (_, 7) => Neither(CS, EQ),
+            (_, 12) => One(LT),
+            (_, 13) => One(GE),
+            (_, 14) => One(LE),
+            (_, 15) => One(GT),
+            _ => return Err(String::from("an unknown condition")),
+        };
+        Ok(it)
+    }
+
+    /// Puts 1 in the 32-bit register if the condition holds, or else 0.
+    fn set(&mut self, d: u32, test: &Test) {
+        let cset = |c: u32, d: u32| 0x1a9f_07e0 | (c ^ 1) << 12 | d;
+        match test {
+            Test::One(c) => self.put(cset(*c, d)),
+            Test::Either(a, b) => {
+                self.put(cset(*a, d));
+                // csinc d, d, wzr, !b: 1 if b holds.
+                self.put(0x1a80_0400 | ZERO << 16 | (*b ^ 1) << 12 | d << 5 | d);
+            }
+            Test::Neither(a, b) => {
+                self.put(cset(*a ^ 1, d));
+                // csel d, d, wzr, !b
+                self.put(0x1a80_0000 | ZERO << 16 | (*b ^ 1) << 12 | d << 5 | d);
+            }
+        }
+    }
+
+    /// Skips this many instructions unless the condition holds.
+    fn unless(&mut self, test: &Test, count: u32) {
+        let branch = |c: u32, count: u32| 0x5400_0000 | count << 5 | c;
+        match test {
+            Test::One(c) => self.put(branch(*c ^ 1, count + 1)),
+            Test::Either(a, b) => {
+                self.put(branch(*a, 2));
+                self.put(branch(*b ^ 1, count + 1));
+            }
+            Test::Neither(a, b) => {
+                self.put(branch(*a, count + 2));
+                self.put(branch(*b, count + 1));
+            }
+        }
+    }
+
+    fn jump(&mut self, to: usize) {
+        self.fixes.push((self.out.len(), Fix::Branch(to)));
+        self.put(0);
+    }
+
+    /// d = the address of a reference, by a word after the code that has its distance. The linker knows this form, and what
+    /// follows it in a jump and a call, and puts shorter ones there. It uses x15.
+    fn address(&mut self, d: u32, reference: usize) {
+        self.fixes.push((self.out.len(), Fix::Word(reference, d)));
+        self.put(0);
+        self.put(0xb980_0000 | d << 5 | 15); // ldrsw x15, [d]
+        self.three(0x8b00_0000, d, d, 15);
+    }
+
+    /// Pushes the address of what follows the next `count` instructions.
+    fn push_return(&mut self, count: i32) {
+        self.put(adr(16, (count + 2) * 4));
+        self.put(0xf800_0c00 | 0x1f8 << 12 | SP << 5 | 16); // str x16, [x28, #-8]!
+    }
+
+    /// Puts the low `width` bytes of `t` in a register, as x86 does: 4 clear the rest, and 1 and 2 keep it.
+    fn insert(&mut self, d: u32, t: u32, width: u8) {
+        match width {
+            1 => self.put(0xb340_1c00 | t << 5 | d),
+            2 => self.put(0xb340_3c00 | t << 5 | d),
+            4 => self.copy_low(d, t),
+            _ => self.copy(d, t),
+        }
+    }
+
+    fn compare_with_zero(&mut self, w: u8, r: u32) {
+        self.sized(0xea00_0000, w, ZERO, r, r); // tst
+    }
+
+    /// Says whether the 16 bytes of a signed product, or the 8 of one of 4 bytes, are more than their low half.
+    fn check_product(&mut self, w: u8, low: u32, high: u32) {
+        if w == 8 {
+            self.put(0xeb80_0000 | low << 16 | 63 << 10 | high << 5 | ZERO); // cmp high, low, asr #63
+        } else {
+            self.put(0xeb20_c000 | high << 16 | high << 5 | ZERO); // cmp high, high, sxtw
+        }
+    }
+
+    /// Any of x86's eight, with `m` in a register. `target` may be `ZERO`.
+    fn calculate(&mut self, op: u8, w: u8, target: u32, n: u32, m: u32, flags_matter: bool) -> Result<(), String> {
+        match op {
+            0 => self.sized(if flags_matter { 0xab00_0000 } else { 0x8b00_0000 }, w, target, n, m),
+            5 | 7 => self.sized(if flags_matter || op == 7 { 0xeb00_0000 } else { 0xcb00_0000 }, w, target, n, m),
+            4 => self.sized(if flags_matter { 0xea00_0000 } else { 0x8a00_0000 }, w, target, n, m),
+            1 | 6 => {
+                self.sized(if op == 1 { 0xaa00_0000 } else { 0xca00_0000 }, w, target, n, m);
+                if flags_matter {
+                    self.compare_with_zero(w, target);
+                }
+            }
+            _ => {
+                // With carry: ARM64 adds its carry, and subtracts the opposite of it.
+                let is_add = op == 2;
+                let has_it = match self.flags {
+                    Flags::Add | Flags::Logic => is_add,
+                    Flags::Sub => !is_add,
+                    Flags::Float => is_add,
+                    _ => return Err(String::from("an unknown carry is read")),
+                };
+                if self.flags == Flags::Float {
+                    // x86's carry says "less, or a NaN".
+                    self.put(0x1a9f_07e0 | (if is_add { LT } else { GE } ^ 1) << 12 | 16);
+                    self.put(0xf100_0400 | 16 << 5 | ZERO);
+                } else if !has_it {
+                    // x16 = whether ARM64's carry is clear, and then the carry of x16 - 1.
+                    self.put(0x1a9f_07e0 | (CC ^ 1) << 12 | 16);
+                    self.put(0xf100_0400 | 16 << 5 | ZERO);
+                }
+                self.sized(if is_add { 0xba00_0000 } else { 0xfa00_0000 }, w, target, n, m);
+            }
+        }
+        Ok(())
+    }
+
+    /// The same on one byte, whose flags come of the top byte of a word. The result goes in x16.
+    fn calculate_byte(&mut self, op: u8, n: u32, number: i64, flags_matter: bool) -> Result<(), String> {
+        if op == 2 || op == 3 {
+            return Err(String::from("a byte is added with carry"));
+        }
+        self.put(0x5300_0000 | 8 << 16 | 7 << 10 | n << 5 | 16); // lsl w16, n, #24
+        self.number(17, (number as u8 as i64) << 24);
+        self.calculate(op, 4, if op == 7 { ZERO } else { 16 }, 16, 17, flags_matter)?;
+        if op != 7 {
+            self.put(0x5300_7c00 | 24 << 16 | 16 << 5 | 16); // lsr w16, w16, #24
+        }
+        Ok(())
+    }
+
+    pub fn inst(&mut self, inst: &Inst, after: usize, flags_matter: bool) -> Result<(), String> {
+        let to = |distance: i32| (after as i64 + distance as i64) as usize;
+        match *inst {
+            Inst::Mov(8, d, Operand::Reg(from)) => self.copy(x(d), x(from)),
+            Inst::Mov(_, d, Operand::Reg(from)) => self.copy_low(x(d), x(from)),
+            Inst::Mov(_, d, Operand::Imm(n)) => self.number(x(d), n),
+            Inst::Mov(w, d, Operand::Mem(a)) => self.load(w, a, x(d)),
+            Inst::Lea(w, d, a) => {
+                self.lea(x(d), a);
+                if w == 4 {
+                    self.copy_low(x(d), x(d));
+                }
+            }
+            Inst::AddWide(d, n) => self.add(x(d), x(d), n as i64),
+            Inst::Load(width, d, a) => self.load(width, a, x(d)),
+            Inst::LoadSigned(width, d, a) => {
+                self.memory(2, false, width, a, x(d));
+                self.after_load(a, d == RAX);
+            }
+            Inst::Store(width, a, from) => self.store(width, a, x(from)),
+            Inst::StoreNumber(width, a, n) => {
+                let from = if n == 0 {
+                    ZERO
+                } else {
+                    self.number(17, n);
+                    17
+                };
+                self.before_store(a, false);
+                self.memory(0, false, width, a, from);
+            }
+            Inst::ZeroExtend(width, d, from) => match width {
+                1 => self.put(0x5300_1c00 | x(from) << 5 | x(d)),
+                _ => self.put(0x5300_3c00 | x(from) << 5 | x(d)),
+            },
+            Inst::SignExtend(width, d, from) => self.put(0x9340_0000 | (width as u32 * 8 - 1) << 10 | x(from) << 5 | x(d)),
+            Inst::Alu(op, 1, d, Operand::Imm(n)) => {
+                self.calculate_byte(op, x(d), n, flags_matter)?;
+                if op != 7 {
+                    self.insert(x(d), 16, 1);
+                }
+            }
+            Inst::Alu(6, w, d, Operand::Reg(from)) if d == from && !flags_matter => {
+                self.sized(0xaa00_0000, w, x(d), ZERO, ZERO); // zero
+            }
+            Inst::Alu(op, w, d, from) => {
+                let (d, target) = (x(d), if op == 7 { ZERO } else { x(d) });
+                match from {
+                    Operand::Imm(n) if (op == 0 || op == 5 || op == 7) && n > -4096 && n < 4096 && (n >= 0 || !flags_matter) => {
+                        // A negative one is the other operation, but for the carry.
+                        let is_add = (op == 0) != (n < 0);
+                        let code = if is_add { 0x9100_0000 } else { 0xd100_0000 } | ((flags_matter || op == 7) as u32) << 29;
+                        self.sized(code | (n.unsigned_abs() as u32) << 10, w, target, d, 0);
+                    }
+                    _ => {
+                        let m = self.value(w, from, 17);
+                        self.calculate(op, w, target, d, m, flags_matter)?;
+                    }
+                }
+            }
+            Inst::AluTo(op, w, a, from) => {
+                self.lea(14, a);
+                let there = Address { base: NONE, index: NONE, scale: 0, offset: 0 };
+                self.at_x14(true, w, 13);
+                self.after_load(if is_own(a) { a } else { there }, false);
+                if let (1, Operand::Imm(n)) = (w, from) {
+                    self.calculate_byte(op, 13, n, flags_matter)?;
+                } else {
+                    let m = self.value(w, from, 17);
+                    self.calculate(op, w, if op == 7 { ZERO } else { 16 }, 13, m, flags_matter)?;
+                }
+                if op != 7 {
+                    self.before_store(if is_own(a) { a } else { there }, false);
+                    self.at_x14(false, w, 16);
+                }
+            }
+            Inst::AddEntry(table) => {
+                // Four fifths of a multiple of 5, by the inverse of 5.
+                self.number(17, 0xcccc_cccc_cccc_cccdu64 as i64);
+                self.three(0x9b00_7c00, 17, x(RAX), 17);
+                self.put(0x8b00_0000 | 17 << 16 | 2 << 10 | x(table) << 5 | x(RAX));
+            }
+            Inst::Test(1, a, b) => {
+                self.three(0x0a00_0000, 16, x(a), x(b));
+                self.put(0x5300_0000 | 8 << 16 | 7 << 10 | 16 << 5 | 16);
+                self.compare_with_zero(4, 16);
+            }
+            Inst::Test(w, a, b) => self.sized(0xea00_0000, w, ZERO, x(a), x(b)),
+            Inst::Imul(w, d, from) => {
+                let m = self.value(w, from, 17);
+                self.multiply(w, x(d), x(d), m, flags_matter);
+            }
+            Inst::ImulBy(w, d, from, n) => {
+                let m = self.value(w, from, 17);
+                self.number(14, n);
+                self.multiply(w, x(d), m, 14, flags_matter);
+            }
+            Inst::Cqo => self.put(0x9340_fc00 | 63 << 16 | x(RAX) << 5 | x(RDX)),
+            Inst::Wide(op, w, from) => self.wide(op, w, from, flags_matter),
+            Inst::Shift(0, w, r) => {
+                self.sized(0xcb00_0000, w, 17, ZERO, x(RCX));
+                self.sized(0x9ac0_2c00, w, x(r), x(r), 17); // ror
+            }
+            Inst::Shift(op, w, r) => self.sized(shift_code(op), w, x(r), x(r), x(RCX)),
+            Inst::ShiftOf(op, w, d, from, count) => {
+                let n = self.value(w, from, 17);
+                self.sized(shift_code(op), w, x(d), n, x(count));
+            }
+            Inst::ShiftBy(op, w, r, n) => {
+                let (n, bits, r) = (n as u32, w as u32 * 8, x(r));
+                let long = if w == 8 { 0x8040_0000 } else { 0 };
+                let top = bits - 1;
+                if op == 0 {
+                    self.put(0x1380_0000 | long | r << 16 | ((bits - n) & top) << 10 | r << 5 | r); // ror
+                } else {
+                    let (low, high) = if op == 4 { ((bits - n) & top, top - n) } else { (n, top) };
+                    self.put(if op == 7 { 0x1300_0000 } else { 0x5300_0000 } | long | low << 16 | high << 10 | r << 5 | r);
+                }
+                if flags_matter && op != 0 && n != 0 {
+                    self.compare_with_zero(w, r);
+                }
+            }
+            Inst::Rotate(r, n) => self.put(0x93c0_0000 | x(r) << 16 | (n as u32) << 10 | x(r) << 5 | x(r)),
+            Inst::SwapBytes(w, r) => self.put(if w == 8 { 0xdac0_0c00 } else { 0x5ac0_0800 } | x(r) << 5 | x(r)),
+            Inst::Set(condition, r) => {
+                let test = self.test(condition)?;
+                self.set(16, &test);
+                self.insert(x(r), 16, 1);
+            }
+            Inst::Cmov(condition, d, from) => {
+                let test = self.test(condition)?;
+                let from = self.value(8, from, 17);
+                match test {
+                    Test::One(c) => self.put(0x9a80_0000 | x(d) << 16 | c << 12 | from << 5 | x(d)),
+                    _ => {
+                        self.unless(&test, 1);
+                        self.three(0xaa00_0000, x(d), ZERO, from);
+                    }
+                }
+            }
+            Inst::Bits(op, w, d, from) => {
+                let n = self.value(w, from, 17);
+                let long = if w == 8 { 0x8000_0000 } else { 0 };
+                match op {
+                    0 => {
+                        self.put(if w == 8 { 0x9e67_0000 } else { 0x1e27_0000 } | n << 5 | 18); // fmov v18, n
+                        self.put(0x0e20_5800 | 18 << 5 | 18); // cnt v18.8b
+                        self.put(0x0e31_b800 | 18 << 5 | 18); // addv b18
+                        self.put(0x1e26_0000 | 18 << 5 | x(d)); // fmov w, s18
+                    }
+                    1 => self.put(0x5ac0_1000 | long | n << 5 | x(d)),
+                    _ => {
+                        self.put(0x5ac0_0000 | long | n << 5 | x(d));
+                        self.put(0x5ac0_1000 | long | x(d) << 5 | x(d));
+                    }
+                }
+            }
+            Inst::Exchange(a, b) => {
+                self.copy(16, x(a));
+                self.copy(x(a), x(b));
+                self.copy(x(b), 16);
+            }
+            Inst::Swap(width, a, r) => {
+                self.lea(16, a);
+                self.barrier();
+                self.exclusive_load(width);
+                self.exclusive_store(width, x(r));
+                self.put(0x3500_0000 | (-2i32 as u32 & 0x7ffff) << 5 | 15); // cbnz w15, back
+                self.barrier();
+                self.insert(x(r), 17, width);
+            }
+            Inst::LockedAdd(width, a, r) => {
+                self.lea(16, a);
+                self.barrier();
+                self.exclusive_load(width);
+                self.three(0x8b00_0000, 14, 17, x(r));
+                self.exclusive_store(width, 14);
+                self.put(0x3500_0000 | (-3i32 as u32 & 0x7ffff) << 5 | 15);
+                self.barrier();
+                self.insert(x(r), 17, width);
+            }
+            Inst::CompareSwap(width, a, r) => {
+                self.lea(16, a);
+                self.barrier();
+                // The expected value, with nothing above its width.
+                self.put(match width {
+                    1 => 0x5300_1c00 | x(RAX) << 5 | 14,
+                    2 => 0x5300_3c00 | x(RAX) << 5 | 14,
+                    4 => 0x2a00_0000 | x(RAX) << 16 | ZERO << 5 | 14,
+                    _ => 0xaa00_0000 | x(RAX) << 16 | ZERO << 5 | 14,
+                });
+                self.exclusive_load(width);
+                self.three(0xeb00_0000, ZERO, 17, 14); // cmp x17, x14
+                self.put(0x5400_0000 | 3 << 5 | NE);
+                self.exclusive_store(width, x(r));
+                self.put(0x3500_0000 | (-4i32 as u32 & 0x7ffff) << 5 | 15);
+                self.barrier();
+                // On success the old value is what rax has already; writing it is harmless but for 4 bytes, whose upper
+                // half x86 then keeps.
+                if width == 4 {
+                    self.put(0x5400_0000 | 2 << 5 | EQ);
+                }
+                self.insert(x(RAX), 17, width);
+            }
+            Inst::Push(r) => self.put(0xf800_0c00 | 0x1f8 << 12 | SP << 5 | x(r)), // str x, [x28, #-8]!
+            Inst::Pop(r) => self.put(0xf840_0400 | 8 << 12 | SP << 5 | x(r)), // ldr x, [x28], #8
+
+            Inst::Jump(d) => self.jump(to(d)),
+            Inst::JumpIf(condition, d) => {
+                let test = self.test(condition)?;
+                match test {
+                    Test::One(c) if self.is_short => {
+                        self.fixes.push((self.out.len(), Fix::If(to(d), c)));
+                        self.put(0);
+                    }
+                    _ => {
+                        self.unless(&test, 1);
+                        self.jump(to(d));
+                    }
+                }
+            }
+            Inst::Call(d) => {
+                self.push_return(1);
+                self.fixes.push((self.out.len(), Fix::Call(to(d))));
+                self.put(0);
+            }
+            Inst::LoadAddress(r, d) => {
+                self.fixes.push((self.out.len(), Fix::Near(to(d), x(r))));
+                self.put(0);
+            }
+            Inst::JumpTo(reference) => {
+                self.address(17, reference);
+                self.put(0xd61f_0000 | 17 << 5); // br x17
+            }
+            Inst::JumpIfTo(condition, reference) => {
+                let test = self.test(condition)?;
+                self.unless(&test, 4);
+                self.address(17, reference);
+                self.put(0xd61f_0000 | 17 << 5);
+            }
+            Inst::CallTo(reference) => {
+                // It ends with the call, so that a processor's guess of where the callee returns to is right.
+                self.push_return(4);
+                self.address(17, reference);
+                self.put(0xd63f_0000 | 17 << 5); // blr x17
+            }
+            Inst::LoadAddressOf(r, reference) => self.address(x(r), reference),
+            Inst::CallBy(r) => {
+                self.push_return(1);
+                self.put(0xd63f_0000 | x(r) << 5);
+            }
+            Inst::CallIn(a) => {
+                self.load(8, a, 17);
+                self.push_return(1);
+                self.put(0xd63f_0000 | 17 << 5);
+            }
+            Inst::JumpBy(r) => self.put(0xd61f_0000 | x(r) << 5),
+            Inst::Ret => {
+                self.put(0xf840_0400 | 8 << 12 | SP << 5 | 16); // ldr x16, [x28], #8
+                self.put(0xd65f_0000 | 16 << 5);
+            }
+            Inst::Illegal => self.put(0),
+            Inst::Trap => self.put(0xd420_0000),
+            Inst::Pause => self.put(0xd503_203f),
+
+            Inst::StoreFloat(width, a, v) => self.store_vector(width, a, v as u32),
+            Inst::ToXmm(w, v, r) => self.put(if w == 8 { 0x9e67_0000 } else { 0x1e27_0000 } | x(r) << 5 | v as u32),
+            Inst::FromXmm(w, r, v) => self.put(if w == 8 { 0x9e66_0000 } else { 0x1e26_0000 } | (v as u32) << 5 | x(r)),
+            Inst::IntToFloat(is_double, v, from) => {
+                let n = self.value(8, from, 17);
+                self.put(0x9e22_0000 | (is_double as u32) << 22 | n << 5 | v as u32);
+            }
+            Inst::FloatToInt(is_double, r, from) => {
+                let kind = (is_double as u32) << 22;
+                let v = self.vector(if is_double { 8 } else { 4 }, from, 18);
+                if flags_matter {
+                    self.put(0xd53b_4200 | 14); // mrs x14, nzcv
+                }
+                // x86 gives the least number for all that doesn't fit, and for NaN. ARM64 gives the nearest, and 0.
+                self.put(0x9e38_0000 | kind | v << 5 | 16);
+                self.number(17, i64::MIN);
+                self.three(0xca00_0000, 15, 16, 17); // The greatest number is all ones once its sign is changed.
+                self.put(0xb100_0400 | 15 << 5 | ZERO); // cmn x15, #1
+                self.put(0x9a80_0000 | 16 << 16 | EQ << 12 | 17 << 5 | 16);
+                self.put(0x1e20_2000 | kind | v << 16 | v << 5);
+                self.put(0x9a80_0000 | 16 << 16 | VS << 12 | 17 << 5 | x(r));
+                if flags_matter {
+                    self.put(0xd51b_4200 | 14); // msr nzcv, x14
+                }
+            }
+            Inst::Signs(width, r, v) => self.signs(width, x(r), v as u32),
+            Inst::SpreadNear(width, v, _) => self.put(if width == 8 { 0x4e08_0c00 } else { 0x4e04_0c00 } | x(RAX) << 5 | v as u32),
+
+            Inst::LoadWide(a) => {
+                self.memory(1, true, 16, a, 16);
+                self.memory(1, true, 16, Address { offset: a.offset + 16, ..a }, 17);
+                self.after_load(a, false);
+            }
+            Inst::StoreWide(a) => {
+                self.before_store(a, false);
+                self.memory(0, true, 16, a, 16);
+                self.memory(0, true, 16, Address { offset: a.offset + 16, ..a }, 17);
+            }
+            Inst::EqualWide(a) => {
+                self.memory(1, true, 16, a, 18);
+                self.memory(1, true, 16, Address { offset: a.offset + 16, ..a }, 19);
+                self.after_load(a, false);
+                self.three(0x6ee0_8c00, 16, 16, 18); // cmeq v16.2d
+                self.three(0x6ee0_8c00, 17, 17, 19);
+            }
+            Inst::SignsWide(r) => {
+                self.number(17, 0);
+                for k in 0..4u32 {
+                    self.put(if k % 2 == 0 { 0x4e08_3c00 } else { 0x4e18_3c00 } | (16 + k / 2) << 5 | 16); // umov
+                    self.put(0xd340_fc00 | 63 << 16 | 16 << 5 | 16); // lsr #63
+                    self.put(0xaa00_0000 | 16 << 16 | k << 10 | 17 << 5 | 17); // orr, lsl #k
+                }
+                self.copy(x(r), 17);
+            }
+            Inst::SpreadWide(v) => {
+                self.put(0x4e08_0400 | (v as u32) << 5 | 16);
+                self.put(0x4e08_0400 | (v as u32) << 5 | 17);
+            }
+            Inst::ClearHighHalves => self.put(0x6f00_e400 | 17), // movi v17.2d, #0
+            _ => return self.lanes(inst),
+        }
+        Ok(())
+    }
+
+    /// At the address in x14.
+    fn at_x14(&mut self, is_load: bool, w: u8, t: u32) {
+        let size = match w { 1 => 0u32, 2 => 1, 4 => 2, _ => 3 };
+        self.put(0x3900_0000 | size << 30 | (is_load as u32) << 22 | 14 << 5 | t);
+    }
+
+    /// d = n * m. It may use x16.
+    fn multiply(&mut self, w: u8, d: u32, n: u32, m: u32, flags_matter: bool) {
+        if !flags_matter {
+            self.sized(0x9b00_7c00, w, d, n, m);
+        } else if w == 8 {
+            self.three(0x9b40_7c00, 16, n, m); // smulh
+            self.three(0x9b00_7c00, d, n, m);
+            self.check_product(8, d, 16);
+        } else {
+            self.three(0x9b20_7c00, 16, n, m); // smull
+            self.copy_low(d, 16);
+            self.check_product(4, d, 16);
+        }
+    }
+
+    /// A multiplication or a division on `rdx` and `rax`.
+    fn wide(&mut self, op: u8, w: u8, from: Operand, flags_matter: bool) {
+        let (low, high) = (x(RAX), x(RDX));
+        let r = self.value(w, from, 11);
+        match (op, w) {
+            (4 | 5, 8) => {
+                self.three(if op == 4 { 0x9bc0_7c00 } else { 0x9b40_7c00 }, 16, low, r);
+                self.three(0x9b00_7c00, low, low, r);
+                self.copy(high, 16);
+                if flags_matter && op == 4 {
+                    self.compare_with_zero(8, 16);
+                } else if flags_matter {
+                    self.check_product(8, low, 16);
+                }
+            }
+            (4 | 5, _) => {
+                self.three(if op == 4 { 0x9ba0_7c00 } else { 0x9b20_7c00 }, 16, low, r);
+                self.copy_low(low, 16);
+                self.put(0xd340_fc00 | 32 << 16 | 16 << 5 | high); // lsr high, x16, #32
+                if flags_matter && op == 4 {
+                    self.compare_with_zero(8, high);
+                } else if flags_matter {
+                    self.check_product(4, low, 16);
+                }
+            }
+            (6, 8) => self.divide(r),
+            (_, 8) => {
+                self.three(0x9ac0_0c00, 16, low, r);
+                // The divisor may be in rdx, which gets the rest.
+                self.put(0x9b00_8000 | r << 16 | low << 10 | 16 << 5 | high);
+                self.copy(low, 16);
+            }
+            _ => {
+                self.copy_low(16, low);
+                self.put(0xaa00_0000 | high << 16 | 32 << 10 | 16 << 5 | 16); // orr x16, x16, high, lsl #32
+                if op == 6 {
+                    self.copy_low(17, r);
+                } else {
+                    self.put(0x9340_7c00 | r << 5 | 17); // sxtw
+                }
+                self.three(if op == 6 { 0x9ac0_0800 } else { 0x9ac0_0c00 }, 15, 16, 17);
+                self.put(0x9b00_8000 | 17 << 16 | 16 << 10 | 15 << 5 | 14);
+                self.copy_low(low, 15);
+                self.copy_low(high, 14);
+            }
+        }
+    }
+
+    fn exclusive_load(&mut self, width: u8) {
+        self.put(0x085f_fc00 | size_code(width) << 30 | 16 << 5 | 17); // ldaxr x17, [x16]
+    }
+
+    fn exclusive_store(&mut self, width: u8, t: u32) {
+        self.put(0x0800_fc00 | size_code(width) << 30 | 15 << 16 | 16 << 5 | t); // stlxr w15, t, [x16]
+    }
+
+    /// rdx:rax by `r`, which is none of x12 to x17: the quotient goes in rax, and the rest in rdx.
+    fn divide(&mut self, r: u32) {
+        let (low, high) = (x(RAX), x(RDX));
+        self.put(0xb500_0000 | 4 << 5 | high); // cbnz high, long
+        self.three(0x9ac0_0800, 16, low, r);
+        self.put(0x9b00_8000 | r << 16 | low << 10 | 16 << 5 | 17); // msub
+        self.put(0x1400_0000 | 16);
+        // A bit at a time, as in long division.
+        self.copy(15, high);
+        self.copy(14, low);
+        self.number(13, 64);
+        self.put(0xd340_fc00 | 63 << 16 | 15 << 5 | 12); // again: the bit that leaves
+        self.put(0x93c0_0000 | 14 << 16 | 63 << 10 | 15 << 5 | 15); // extr x15, x15, x14, #63
+        self.put(0xd37f_f800 | 14 << 5 | 14); // lsl x14, x14, #1
+        self.put(0xb500_0000 | 3 << 5 | 12); // cbnz x12, subtract
+        self.three(0xeb00_0000, ZERO, 15, r);
+        self.put(0x5400_0000 | 3 << 5 | CC); // b.lo skip
+        self.three(0xcb00_0000, 15, 15, r); // subtract
+        self.put(0xb240_0000 | 14 << 5 | 14); // orr x14, x14, #1
+        self.put(0xd100_0400 | 13 << 5 | 13); // skip
+        self.put(0xb500_0000 | (-9i32 as u32 & 0x7ffff) << 5 | 13); // cbnz x13, again
+        self.copy(17, 15);
+        self.copy(16, 14);
+        self.copy(low, 16);
+        self.copy(high, 17);
+    }
+}
+
+
+/// `lslv`, `lsrv` or `asrv`, on 8 bytes.
+fn shift_code(op: u8) -> u32 {
+    match op {
+        4 => 0x9ac0_2000,
+        5 => 0x9ac0_2400,
+        _ => 0x9ac0_2800,
+    }
+}
+
+fn adr(d: u32, distance: i32) -> u32 {
+    let n = distance as u32;
+    0x1000_0000 | (n & 3) << 29 | (n >> 2 & 0x7ffff) << 5 | d
+}

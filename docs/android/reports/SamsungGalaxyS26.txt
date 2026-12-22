@@ -1,0 +1,52 @@
+phone: samsung SM-S942U1, Android 16, arm64-v8a
+kernel: 6.12.30-android16-5-p595aaaa-abogkiS942USQU1AZAD-4k aarch64, pages of 4096 bytes, processor: QTI SM8850
+12750 cases, 60 states each
+instructions: every result is the same as on x86-64
+programs:
+same: 466, different: 0
+soak: 22195 rounds in 45 s, 0 failures
+races:
+message passing: 165707776 races, 161365600 of them close, 0 forbidden results
+store buffering: 159875072 races, 159875072 of them close, 0 forbidden results
+load buffering: 191561728 races, 184923123 of them close, 0 forbidden results
+speed:
+fib 9227465 88 ms
+map 100003 13 ms
+sort 143065591094790 22 ms
+sum 16.002164 13 ms
+
+The apps, in a second session:
+phone: samsung SM-S942U1, Android 16, arm64-v8a
+kernel: 6.12.30-android16-5-p595aaaa-abogkiS942USQU1AZAD-4k aarch64, pages of 4096 bytes, processor: QTI SM8850
+app tasks: crashes of the host: 0
+page shown: Tasks
+page shown: Tasks
+page shown: Tasks
+page shown: Tasks
+app phone: crashes of the host: 0
+Hello from Rattle
+folder: /data/data/com.qubitpage.rattle.phone/files
+17984 primes below 200000, by 8 threads in 8 ms
+started 1 times
+Type words, and I count them. An empty line ends the program.
+{"one": 2, "two": 1}
+Bye
+the program ended with 0
+the phone's own network: 2 received
+app sandbox: crashes of the host: 0
+Seccomp: 2
+ok the sandbox's filter
+ok files
+ok threads
+ok time
+ok memory
+ok packets
+ok names and the web
+panicked at /home/ubuntu/rattle-test/arm/ak/sandbox.rt:123:20:
+index out of bounds
+next is a panic
+the program ended with 132
+app soak: crashes of the host: 0
+9873 rounds in 20 s, 0 failures
+the program ended with 0
+done

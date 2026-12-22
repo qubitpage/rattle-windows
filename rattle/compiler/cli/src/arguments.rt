@@ -138,8 +138,9 @@ options of link and verdict:
   --table-space BYTES  room for the tables that generic code builds (default: 256 MiB)
 
 option of bodies, object, build and verdict:
-  --target NAME  x86_64-linux (default) or x86_64-windows. A crate builds for a target only if its
-                 `#![targets(..)]` lists it, and every crate below it does too
+  --target NAME  x86_64-linux (default), x86_64-windows or aarch64-linux. A crate builds for a target
+                 only if its `#![targets(..)]` lists it, and every crate below it does too.
+                 aarch64-linux, which is also for Android, takes crates for x86_64-linux
 
 option of theorem, and of verdict with no --image:
   --processor NAME  x86-64-v3 (default) or x86-64-v4+vbmi2+vnni+vpopcntdq, which needs VBMI
@@ -230,6 +231,8 @@ pub struct Arguments<'a> {
     table_space: u64,
     pub uses_avx512: bool,
     pub target_os: TargetOs,
+    /// Whether the program is for ARM64, which the linker translates its code to.
+    pub is_arm64: bool,
     pub foreign_stack: u64,
     search_depth: u32,
     effort: EffortConfig,
@@ -287,6 +290,7 @@ impl<'a> Arguments<'a> {
             table_space: limits::DEFAULT_TABLE_SPACE_BYTES,
             uses_avx512: false,
             target_os: TargetOs::Linux,
+            is_arm64: false,
             foreign_stack: limits::DEFAULT_FOREIGN_STACK_BYTES,
             search_depth: limits::DEFAULT_SEARCH_DEPTH,
             effort: EffortConfig::default(),
@@ -459,6 +463,11 @@ impl<'a> Arguments<'a> {
     fn check_target(&self) -> Result<(), String> {
         // Windows has a backend for unproved executables only: no theorem, verdict or image yet.
         let proves = matches!(self.step, Step::CodegenInterface | Step::Theorem | Step::Verdict);
+        if self.is_arm64 && proves {
+            return Err(String::from(
+                "error: `--target aarch64-linux` makes unproved executables only, with `build`, `object` and `link`",
+            ));
+        }
         if self.target_os == TargetOs::Windows && proves {
             return Err(String::from(
                 "error: `--target x86_64-windows` makes unproved executables only, with `build`, `object` and `link`",
@@ -633,7 +642,7 @@ impl<'a> Arguments<'a> {
             "--stack-size" => self.stack_size = parse_stack_size(value)?,
             "--table-space" => self.table_space = parse_size(value)?,
             "--processor" => self.uses_avx512 = parse_processor(value)?,
-            "--target" => self.target_os = parse_target(value)?,
+            "--target" => (self.target_os, self.is_arm64) = parse_target(value)?,
             "--foreign-stack" => self.foreign_stack = parse_size(value)?,
             "--threads" => self.threads = Some(parse_count(value)?),
             "--seed" => self.seed = Some(parse_amount(value)?),
@@ -852,11 +861,12 @@ fn parse_processor(word: &str) -> Result<bool, String> {
     }
 }
 
-/// The operating system of a target's name.
-fn parse_target(word: &str) -> Result<TargetOs, String> {
+/// The operating system of a target's name, and whether it is for ARM64.
+fn parse_target(word: &str) -> Result<(TargetOs, bool), String> {
     match word {
-        "x86_64-linux" => Ok(TargetOs::Linux),
-        "x86_64-windows" => Ok(TargetOs::Windows),
+        "x86_64-linux" => Ok((TargetOs::Linux, false)),
+        "aarch64-linux" => Ok((TargetOs::Linux, true)),
+        "x86_64-windows" => Ok((TargetOs::Windows, false)),
         _ => Err(format!("error: unknown target `{word}`")),
     }
 }

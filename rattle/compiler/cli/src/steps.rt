@@ -208,6 +208,9 @@ pub fn link_inputs(
     pool: &Pool,
 ) -> Result<(), String> {
     if let Some(path) = arguments.image {
+        if arguments.is_arm64 {
+            return Err(String::from("error: `--image` doesn't support `--target aarch64-linux`"));
+        }
         if arguments.target_os == TargetOs::Windows {
             return Err(String::from("error: `--image` doesn't support `--target x86_64-windows` yet"));
         }
@@ -220,7 +223,9 @@ pub fn link_inputs(
     parallel::leave(pool, inputs);
 
     let (limits, config) = (arguments.limits, arguments.runtime());
-    let linked = if arguments.target_os == TargetOs::Windows {
+    let linked = if arguments.is_arm64 {
+        codegen::link_arm64_program(needed, arguments.crate_name, limits, config, pool)
+    } else if arguments.target_os == TargetOs::Windows {
         codegen::link_windows_program(needed, arguments.crate_name, limits, config, pool)
     } else {
         codegen::link_program(needed, arguments.crate_name, limits, config, pool)

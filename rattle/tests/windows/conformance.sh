@@ -17,6 +17,7 @@ one() {
   main="$copy/$(basename "$f")"
   # Every program states its targets; these state none, which means Linux alone.
   grep -q '^#!\[targets' "$main" || awk 'BEGIN{d=0} !d && /^#!\[|^use |^fn |^pub |^mod |^#\[|^const |^struct |^impl /{print "#![targets(\"x86_64-linux\", \"x86_64-windows\")]"; d=1} {print}' "$main" > "$main.new" && mv "$main.new" "$main" 2>/dev/null
+  echo "$main" > "$OUT/src/$name.main"
   build x86_64-linux "$name" "$OUT/linux/$name" "$main" || { echo "SKIP $name: not a program for std alone"; rm -f "$OUT/linux/$name"; return; }
   if ! build x86_64-windows "$name" "$OUT/win/$name.exe" "$main"; then echo "NOBUILD $name $(head -c 300 "$OUT/src/$name.x86_64-windows.log" | tr '\n' ' ')"; return; fi
   mkdir -p "$OUT/run/$name"; ( cd "$OUT/run/$name" && timeout 60 "$OUT/linux/$name" < /dev/null > "$OUT/win/$name.want" 2> "$OUT/win/$name.want-err"; echo $? > "$OUT/win/$name.code" )

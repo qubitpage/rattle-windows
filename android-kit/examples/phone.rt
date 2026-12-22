@@ -1,0 +1,45 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! A console program for Android: what it prints, the host app shows, and what is typed there, it reads.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux", "x86_64-windows")]
+
+use std::collections::BTreeMap;
+use std::io::{self, BufRead};
+use std::thread;
+use std::time::Instant;
+use std::{env, fs};
+
+fn is_prime(n: u64) -> bool {
+    n > 1 && (2..).take_while(|d| d * d <= n).all(|d| n % d != 0)
+}
+
+fn main() -> io::Result<()> {
+    println!("Hello from Rattle");
+    println!("folder: {}", env::current_dir()?.display());
+    let count = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let start = Instant::now();
+    let parts: Vec<_> = (0..count as u64)
+        .map(|k| thread::spawn(move || (0..200_000u64).filter(|n| n % count as u64 == k && is_prime(*n)).count()))
+        .collect();
+    let primes: usize = parts.into_iter().map(|it| it.join().unwrap()).sum();
+    println!("{} primes below 200000, by {} threads in {} ms", primes, count, start.elapsed().as_millis());
+    fs::write("visits.txt", format!("{}\n", fs::read_to_string("visits.txt").ok().and_then(|t| t.trim().parse::<u32>().ok()).unwrap_or(0) + 1))?;
+    println!("started {} times", fs::read_to_string("visits.txt")?.trim());
+    println!("Type words, and I count them. An empty line ends the program.");
+    let mut words: BTreeMap<String, u32> = BTreeMap::new();
+    for line in io::stdin().lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            break;
+        }
+        for word in line.split_whitespace() {
+            *words.entry(word.to_lowercase()).or_insert(0) += 1;
+        }
+        println!("{:?}", words);
+    }
+    println!("Bye");
+    Ok(())
+}

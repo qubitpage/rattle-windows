@@ -1,6 +1,6 @@
 # What we tested on Windows
 
-Results of version 0.1.0, 22 December 2026, on Windows Server 2025 (10.0.26100) and Windows Server 2022 (10.0.20348), each with 2 virtual processors (Intel Xeon Platinum 8259CL) and 4 GB of memory. They are tests, not proofs.
+Results of version 0.2.0, 22 December 2026, on Windows Server 2025 (10.0.26100) and Windows Server 2022 (10.0.20348), each with 2 virtual processors (Intel Xeon Platinum 8259CL) and 4 GB of memory. They are tests, not proofs.
 
 ## Anthropic's test programs, on both systems
 
@@ -40,9 +40,10 @@ The ones that differ, and why:
 | The web server: 2,000 visits in a row, then 3,200 from 8 visitors at once | all answered; about 100 MB reserved, and it doesn't grow |
 | `clicks`: a window that clicks itself 3 times | 3 clicks seen |
 | `notes`: typing, saving, and the question before it closes with changes | right |
-| `soak`, 60 seconds | about 4,000 rounds, no failure |
+| `soak`, 60 seconds | 3,926 rounds on 2025 and 4,931 on 2022, no failure |
+| `soak`, one hour, on 2022 (version 0.1.0) | 239,437 rounds, no failure; between 464 and 549 MB in use |
 
-`soak` runs six threads that allocate, fill maps, write and read files, echo data over TCP and start threads, and checks every result.
+`soak` runs six threads that allocate, fill maps, write and read files, echo data over TCP and start threads, and checks every result. Its memory goes up and down with the random sizes that it asks for: on Linux it was between 169 and 206 MB in 25 minutes. Windows counts what a program sets aside, and Linux what it has touched.
 
 ## The compiler
 
@@ -51,7 +52,7 @@ Its bootstrap builds it with itself until the result repeats: stages 4 and 5 are
 ## What we didn't test
 
 - Windows 10 and 11 desktop editions, and Windows on ARM.
-- Days of continuous use.
+- Days of continuous use: an hour is the longest.
 - Rattle's tests that need Linux (`tests/programs/linux`), and those with proofs: no proof covers Windows.
 
 ## Repeat it

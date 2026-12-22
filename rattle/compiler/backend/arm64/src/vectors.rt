@@ -1,0 +1,371 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! Floats, and x86's operations on 16 bytes, by those of ARM64. Every xmm register is the v register of its number, and
+//! v18 to v23 are for scratch.
+
+use crate::decode::{Inst, Operand};
+use crate::emit::Emitter;
+
+const A: u32 = 18;
+const B: u32 = 19;
+const C: u32 = 20;
+const D: u32 = 21;
+
+const MOVE: u32 = 0x4ea0_1c00;
+const AND: u32 = 0x4e20_1c00;
+const WITHOUT: u32 = 0x4e60_1c00;
+const XOR: u32 = 0x6e20_1c00;
+/// d = d has a bit ? n : m.
+const PICK: u32 = 0x6e60_1c00;
+
+impl Emitter {
+    fn vector_copy(&mut self, d: u32, n: u32) {
+        if d != n {
+            self.three(MOVE, d, n, n);
+        }
+    }
+
+    fn two(&mut self, op: u32, d: u32, n: u32) {
+        self.put(op | n << 5 | d);
+    }
+
+    fn zero(&mut self, d: u32) {
+        self.put(0x6f00_e400 | d);
+    }
+
+    /// The same number in each lane of 1 << size bytes. It uses x17.
+    fn repeat(&mut self, size: u32, d: u32, n: i64) {
+        self.number(17, n);
+        self.put(0x4e00_0c00 | (1 << size) << 16 | 17 << 5 | d);
+    }
+
+    pub(crate) fn lanes(&mut self, inst: &Inst) -> Result<(), String> {
+        match *inst {
+            Inst::LoadFloat(width, v, a) => self.load_vector(width, a, v as u32),
+            Inst::MoveVector(d, n) => self.vector_copy(d as u32, n as u32),
+            Inst::Float(op, is_double, d, left, right) => {
+                let m = self.vector(if is_double { 8 } else { 4 }, right, A);
+                let (kind, d, n) = ((is_double as u32) << 22, d as u32, left as u32);
+                match op {
+                    0 => self.three(0x1e20_2800 | kind, d, n, m),
+                    1 => self.three(0x1e20_3800 | kind, d, n, m),
+                    2 => self.three(0x1e20_0800 | kind, d, n, m),
+                    3 => self.three(0x1e20_1800 | kind, d, n, m),
+                    _ => self.two(0x1e21_c000 | kind, d, m),
+                }
+            }
+            Inst::Round(how, is_double, d, n) => {
+                let op = [0x1e24_4000, 0x1e25_4000, 0x1e24_c000, 0x1e25_c000][how as usize & 3];
+                self.two(op | (is_double as u32) << 22, d as u32, n as u32);
+            }
+            Inst::MulAdd(is_double, sum, a, b) => {
+                let m = self.vector(if is_double { 8 } else { 4 }, b, A);
+                let sum = sum as u32;
+                self.put(0x1f00_0000 | (is_double as u32) << 22 | m << 16 | sum << 10 | (a as u32) << 5 | sum);
+            }
+            Inst::MulAddLanes(is_double, sum, a, b) => {
+                let m = self.vector(16, b, A);
+                self.three(0x4e20_cc00 | (is_double as u32) << 22, sum as u32, a as u32, m);
+            }
+            Inst::Compare(is_double, a, b) => {
+                let m = self.vector(if is_double { 8 } else { 4 }, b, A);
+                self.put(0x1e20_2000 | (is_double as u32) << 22 | m << 16 | (a as u32) << 5);
+            }
+            Inst::FloatToFloat(is_double, d, from) => {
+                let n = self.vector(if is_double { 4 } else { 8 }, from, A);
+                self.two(if is_double { 0x1e22_c000 } else { 0x1e62_4000 }, d as u32, n);
+            }
+            Inst::Shuffle(d, n, order) => {
+                let n = n as u32;
+                for k in 0..4u32 {
+                    let from = (order >> (2 * k)) as u32 & 3;
+                    self.put(0x6e00_0400 | (k << 3 | 4) << 16 | (from << 2) << 11 | n << 5 | A); // ins v18.s[k], n.s[from]
+                }
+                self.vector_copy(d as u32, A);
+            }
+            Inst::ShiftLanes(op, width, d, n, count) => self.shift_lanes(op, width, d as u32, n as u32, count as u32)?,
+            Inst::Lanes(prefix, opcode, is_long, d, left, right, number) => {
+                self.operate(prefix, opcode, is_long, d as u32, left as u32, right as u32, number)?;
+            }
+            _ => return Err(String::from("an instruction with no translation")),
+        }
+        Ok(())
+    }
+
+    fn shift_lanes(&mut self, op: u8, width: u8, d: u32, n: u32, count: u32) -> Result<(), String> {
+        let bits = width as u32 * 8;
+        match op {
+            6 if count < bits => self.two(0x4f00_5400 | (bits + count) << 16, d, n), // shl
+            _ if count == 0 => self.vector_copy(d, n),
+            2 if count < bits => self.two(0x6f00_0400 | (2 * bits - count) << 16, d, n), // ushr
+            4 if bits < 64 => self.two(0x4f00_0400 | (2 * bits - count.min(bits)) << 16, d, n), // sshr
+            2 | 6 => self.zero(d),
+            _ => return Err(String::from("a shift of lanes that x86 lacks")),
+        }
+        Ok(())
+    }
+
+    /// Each lane of `n` by the signed low byte of the lane of `counts`, to the left.
+    fn shift_each(&mut self, size: u32, is_signed: bool, d: u32, n: u32, counts: u32) {
+        self.three(if is_signed { 0x4e20_4400 } else { 0x6e20_4400 } | size << 22, d, n, counts);
+    }
+
+    fn operate(&mut self, prefix: u8, opcode: u16, is_long: bool, d: u32, l: u32, r: u32, number: u8) -> Result<(), String> {
+        // On integers, all but a few have the prefix 66.
+        let of_integers = |opcode: u16| -> Option<u32> {
+            Some(match opcode {
+                0x0ffc => 0x4e20_8400, // add
+                0x0ffd => 0x4e60_8400,
+                0x0ffe => 0x4ea0_8400,
+                0x0fd4 => 0x4ee0_8400,
+                0x0ff8 => 0x6e20_8400, // sub
+                0x0ff9 => 0x6e60_8400,
+                0x0ffa => 0x6ea0_8400,
+                0x0ffb => 0x6ee0_8400,
+                0x0fd5 => 0x4e60_9c00, // mul
+                0x3840 => 0x4ea0_9c00,
+                0x0f74 => 0x6e20_8c00, // cmeq
+                0x0f75 => 0x6e60_8c00,
+                0x0f76 => 0x6ea0_8c00,
+                0x3829 => 0x6ee0_8c00,
+                0x0f64 => 0x4e20_3400, // cmgt
+                0x0f65 => 0x4e60_3400,
+                0x0f66 => 0x4ea0_3400,
+                0x3837 => 0x4ee0_3400,
+                0x3838 => 0x4e20_6c00, // smin
+                0x0fea => 0x4e60_6c00,
+                0x3839 => 0x4ea0_6c00,
+                0x383c => 0x4e20_6400, // smax
+                0x0fee => 0x4e60_6400,
+                0x383d => 0x4ea0_6400,
+                0x0fda => 0x6e20_6c00, // umin
+                0x383a => 0x6e60_6c00,
+                0x383b => 0x6ea0_6c00,
+                0x0fde => 0x6e20_6400, // umax
+                0x383e => 0x6e60_6400,
+                0x383f => 0x6ea0_6400,
+                0x0f60 => 0x4e00_3800, // zip1
+                0x0f61 => 0x4e40_3800,
+                0x0f62 => 0x4e80_3800,
+                0x0f6c => 0x4ec0_3800,
+                0x0f68 => 0x4e00_7800, // zip2
+                0x0f69 => 0x4e40_7800,
+                0x0f6a => 0x4e80_7800,
+                0x0f6d => 0x4ec0_7800,
+                0x0fdc => 0x6e20_0c00, // uqadd
+                0x0fdd => 0x6e60_0c00,
+                0x0fd8 => 0x6e20_2c00, // uqsub
+                0x0fd9 => 0x6e60_2c00,
+                0x0fec => 0x4e20_0c00, // sqadd
+                0x0fed => 0x4e60_0c00,
+                0x0fe8 => 0x4e20_2c00, // sqsub
+                0x0fe9 => 0x4e60_2c00,
+                _ => return None,
+            })
+        };
+        let of_one = |opcode: u16| -> Option<u32> {
+            Some(match opcode {
+                0x381c => 0x4e20_b800, // abs
+                0x381d => 0x4e60_b800,
+                0x381e => 0x4ea0_b800,
+                0x3820 => 0x0f08_a400, // sxtl
+                0x3823 => 0x0f10_a400,
+                0x3825 => 0x0f20_a400,
+                0x3878 => 0x4e01_0400, // dup
+                0x3879 => 0x4e02_0400,
+                0x3858 => 0x4e04_0400,
+                0x3859 => 0x4e08_0400,
+                _ => return None,
+            })
+        };
+        if prefix == 1 {
+            if let Some(op) = of_integers(opcode) {
+                self.three(op, d, l, r);
+                return Ok(());
+            }
+            if let Some(op) = of_one(opcode) {
+                self.two(op, d, r);
+                return Ok(());
+            }
+        }
+        // Without a prefix the lanes are singles, and with 66 they are doubles.
+        let kind = (prefix as u32 & 1) << 22;
+        match (prefix, opcode) {
+            (0, 0x0f54) => self.three(AND, d, l, r),
+            (0, 0x0f55) => self.three(WITHOUT, d, r, l),
+            (0, 0x0f56) => self.three(MOVE, d, l, r),
+            (0, 0x0f57) => self.three(XOR, d, l, r),
+            (0 | 1, 0x0f58) => self.three(0x4e20_d400 | kind, d, l, r),
+            (0 | 1, 0x0f59) => self.three(0x6e20_dc00 | kind, d, l, r),
+            (0 | 1, 0x0f5c) => self.three(0x4ea0_d400 | kind, d, l, r),
+            (0 | 1, 0x0f5e) => self.three(0x6e20_fc00 | kind, d, l, r),
+            (0 | 1, 0x0f51) => self.two(0x6ea1_f800 | kind, d, r),
+            // The right one, unless the left one is less, or greater: also for NaNs and zeros.
+            (0 | 1, 0x0f5d | 0x0f5f) => {
+                let (greater, less) = if opcode == 0x0f5d { (r, l) } else { (l, r) };
+                self.three(0x6ea0_e400 | kind, A, greater, less); // fcmgt
+                self.three(PICK, A, l, r);
+                self.vector_copy(d, A);
+            }
+            (0 | 1, 0x0fc2) => match number {
+                0 => self.three(0x4e20_e400 | kind, d, l, r), // fcmeq
+                1 => self.three(0x6ea0_e400 | kind, d, r, l), // fcmgt
+                2 => self.three(0x6e20_e400 | kind, d, r, l), // fcmge
+                4 => {
+                    self.three(0x4e20_e400 | kind, d, l, r);
+                    self.two(0x6e20_5800, d, d); // mvn
+                }
+                _ => return Err(String::from("another comparison of lanes")),
+            },
+            (1, 0x3a08 | 0x3a09) => {
+                let op = match number {
+                    8 => 0x4e21_8800,  // frintn
+                    9 => 0x4e21_9800,  // frintm
+                    10 => 0x4ea1_8800, // frintp
+                    11 => 0x4ea1_9800, // frintz
+                    _ => return Err(String::from("another rounding of lanes")),
+                };
+                self.two(op | ((opcode & 1) as u32) << 22, d, r);
+            }
+            (1, 0x3a0f) => match number {
+                0..=15 => self.put(0x6e00_0000 | l << 16 | (number as u32) << 11 | r << 5 | d), // ext d, r, l
+                16..=31 => {
+                    self.zero(A);
+                    self.put(0x6e00_0000 | A << 16 | (number as u32 - 16) << 11 | l << 5 | d);
+                }
+                _ => self.zero(d),
+            },
+            (1, 0x3800) => {
+                // An index whose top bit is set gives 0, and any other counts by its low four bits.
+                self.put(0x4f04_e5e0 | A); // movi v18.16b, #0x8f
+                self.three(AND, A, r, A);
+                self.three(0x4e00_0000, d, l, A); // tbl
+            }
+            // Packing the lanes of both, with the nearest number for what doesn't fit.
+            (1, 0x0f63) => self.pack(0x0e21_4800, d, l, r),
+            (1, 0x0f6b) => self.pack(0x0e61_4800, d, l, r),
+            (1, 0x0f67) => self.pack(0x2e21_2800, d, l, r),
+            (1, 0x382b) => self.pack(0x2e61_2800, d, l, r),
+            (1, 0x0ff4 | 0x3828) => {
+                self.two(0x0ea1_2800, A, l); // xtn
+                self.two(0x0ea1_2800, B, r);
+                self.three(if opcode == 0x0ff4 { 0x2ea0_c000 } else { 0x0ea0_c000 }, d, A, B); // umull, smull
+            }
+            (1, 0x0fe4 | 0x0fe5) => {
+                let op = if opcode == 0x0fe4 { 0x2e60_c000 } else { 0x0e60_c000 };
+                self.three(op, A, l, r);
+                self.three(op | 0x4000_0000, B, l, r);
+                self.three(0x4e40_5800, d, A, B); // uzp2
+            }
+            (1, 0x0ff6) => {
+                self.three(0x6e20_7400, A, l, r); // uabd
+                self.two(0x6e20_2800, A, A); // uaddlp, up to 8 bytes
+                self.two(0x6e60_2800, A, A);
+                self.two(0x6ea0_2800, d, A);
+            }
+            (1, 0x0ff1..=0x0ff3 | 0x0fd1..=0x0fd3 | 0x0fe1..=0x0fe2) => {
+                // All lanes by the low 8 bytes. A count that is too large gives 0, or the sign.
+                let size = opcode as u32 & 3;
+                self.put(0x9e66_0000 | r << 5 | 16); // fmov x16, r
+                self.put(0xd340_fc00 | 6 << 16 | 16 << 5 | 17); // lsr x17, x16, #6
+                self.put(0xb400_0000 | 2 << 5 | 17); // cbz x17, over the next
+                self.put(0xd280_0000 | 64 << 5 | 16); // mov x16, #64
+                if opcode < 0x0ff0 {
+                    self.three(0xcb00_0000, 16, 31, 16); // neg
+                }
+                self.put(0x4e00_0c00 | (1 << size) << 16 | 16 << 5 | A);
+                self.shift_each(size, opcode & 0xfff0 == 0x0fe0, d, l, A);
+            }
+            (1, 0x3845..=0x3847) => {
+                let size = if is_long { 3 } else { 2 };
+                if is_long && opcode == 0x3846 {
+                    return Err(String::from("a shift of lanes that x86 lacks"));
+                }
+                // What isn't less than the lane's size gives 0, or the sign.
+                self.repeat(size, B, if is_long { 63 } else { 31 });
+                self.three(0x6e20_3400 | size << 22, B, r, B); // cmhi
+                self.vector_copy(A, r);
+                if opcode != 0x3847 {
+                    self.two(0x6e20_b800 | size << 22, A, r); // neg
+                }
+                if opcode == 0x3846 {
+                    self.repeat(size, C, -31);
+                    self.three(PICK, B, C, A);
+                    self.shift_each(size, true, d, l, B);
+                } else {
+                    self.shift_each(size, false, A, l, A);
+                    self.three(WITHOUT, d, A, B);
+                }
+            }
+            (0, 0x0f5b) => self.two(0x4e21_d800, d, r), // scvtf
+            (0, 0x0f5a) => self.two(0x0e61_7800, d, r), // fcvtl
+            (1, 0x0f5a) => self.two(0x0e61_6800, d, r), // fcvtn
+            (2, 0x0fe6) => {
+                self.two(0x0f20_a400, A, r);
+                self.two(0x4e61_d800, d, A);
+            }
+            (2, 0x0f5b) => {
+                // x86 gives the least number for all that doesn't fit, and for NaN.
+                self.repeat(2, B, 0x4f00_0000); // 2^31
+                self.three(0x6ea0_e400, B, B, r);
+                self.two(0x4ea1_b800, A, r); // fcvtzs
+                self.repeat(2, C, 0x8000_0000);
+                self.three(PICK, B, A, C);
+                self.vector_copy(d, B);
+            }
+            (1, 0x0fe6) => {
+                self.two(0x4ee1_b800, A, r); // fcvtzs, to 8 bytes
+                self.two(0x0ea1_4800, B, A); // sqxtn
+                self.two(0x0f20_a400, C, B);
+                self.three(0x6ee0_8c00, C, C, A); // whether it fit
+                self.three(0x4e60_e400, D, r, r); // and is no NaN
+                self.three(AND, C, C, D);
+                self.two(0x0ea1_2800, C, C);
+                self.repeat(2, D, 0x8000_0000);
+                self.three(PICK & !0x4000_0000, C, B, D);
+                self.three(MOVE & !0x4000_0000, d, C, C); // the low half; the rest is 0
+            }
+            _ => return Err(format!("operation {:x} on 16 bytes", opcode)),
+        }
+        Ok(())
+    }
+
+    fn pack(&mut self, op: u32, d: u32, l: u32, r: u32) {
+        self.two(op, A, l);
+        self.two(op | 0x4000_0000, A, r);
+        self.vector_copy(d, A);
+    }
+
+    /// The top bit of each lane.
+    pub(crate) fn signs(&mut self, width: u8, d: u32, v: u32) {
+        match width {
+            1 => {
+                self.two(0x4f09_0400, A, v); // sshr v18.16b, #7
+                self.repeat(3, B, 0x8040_2010_0804_0201u64 as i64);
+                self.three(AND, A, A, B);
+                self.put(0x6e00_4000 | A << 16 | A << 5 | B); // ext v19, v18, v18, #8
+                self.three(0x4e00_3800, A, A, B); // zip1
+                self.two(0x4e71_b800, A, A); // addv h18
+                self.put(0x1e26_0000 | A << 5 | d);
+            }
+            4 => {
+                self.two(0x6f21_0400, A, v); // ushr v18.4s, #31
+                self.put(0x4e08_3c00 | A << 5 | 16); // umov x16, v18.d[0]
+                self.put(0x4e18_3c00 | A << 5 | 17);
+                self.put(0xaa40_0000 | 16 << 16 | 31 << 10 | 16 << 5 | 16); // orr x16, x16, x16, lsr #31
+                self.put(0xaa40_0000 | 17 << 16 | 31 << 10 | 17 << 5 | 17);
+                self.put(0x1200_0400 | 16 << 5 | 16); // and w16, w16, #3
+                self.put(0x1200_0400 | 17 << 5 | 17);
+                self.put(0x2a00_0000 | 17 << 16 | 2 << 10 | 16 << 5 | d); // orr d, w16, w17, lsl #2
+            }
+            _ => {
+                self.put(0x4e08_3c00 | v << 5 | 16);
+                self.put(0x4e18_3c00 | v << 5 | 17);
+                self.put(0xd340_fc00 | 63 << 16 | 16 << 5 | 16); // lsr #63
+                self.put(0xd340_fc00 | 63 << 16 | 17 << 5 | 17);
+                self.put(0x2a00_0000 | 17 << 16 | 1 << 10 | 16 << 5 | d);
+            }
+        }
+    }
+}

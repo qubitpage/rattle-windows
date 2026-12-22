@@ -1,0 +1,100 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! Three pairs of threads that race on purpose, millions of times, and count what atomics forbid. An ARM64 processor
+//! reorders loads and stores that have no barrier, so a missing one shows here. The argument is the number of seconds.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Instant;
+
+const CELLS: usize = 1 << 15;
+/// Two numbers this far apart are in different cache lines.
+const APART: usize = 32;
+
+struct Shared {
+    x: Vec<AtomicU32>,
+    y: Vec<AtomicU32>,
+    turn: AtomicUsize,
+}
+
+/// Both threads leave together.
+fn meet(shared: &Shared, turn: usize) {
+    shared.turn.fetch_add(1, Ordering::SeqCst);
+    while shared.turn.load(Ordering::Acquire) < turn * 2 {
+        std::hint::spin_loop();
+    }
+}
+
+fn numbers() -> Vec<AtomicU32> {
+    (0..CELLS * APART).map(|_| AtomicU32::new(0)).collect()
+}
+
+/// Each thread runs its half on every cell, and `is_wrong` judges what the two halves saw.
+fn race(seconds: u64, first: fn(&AtomicU32, &AtomicU32, u32) -> u32, second: fn(&AtomicU32, &AtomicU32, u32) -> u32, is_wrong: fn(u32, u32, u32) -> bool) -> (u64, u64, u64) {
+    let shared = Arc::new(Shared { x: numbers(), y: numbers(), turn: AtomicUsize::new(0) });
+    let start = Instant::now();
+    let (mut total, mut wrong, mut close, mut rounds) = (0u64, 0u64, 0u64, 0usize);
+    while start.elapsed().as_secs() < seconds {
+        rounds += 1;
+        let now = rounds as u32;
+        let halves: Vec<_> = [first, second]
+            .into_iter()
+            .map(|half| {
+                let (shared, turn) = (Arc::clone(&shared), rounds);
+                thread::spawn(move || {
+                    let mut saw = Vec::with_capacity(CELLS);
+                    meet(&shared, turn);
+                    for k in 0..CELLS {
+                        // Not in order, so that the processor can't fetch ahead.
+                        let at = (k * 7919) % CELLS * APART;
+                        saw.push(half(&shared.x[at], &shared.y[at], now));
+                    }
+                    saw
+                })
+            })
+            .collect();
+        let saw: Vec<Vec<u32>> = halves.into_iter().map(|it| it.join().unwrap()).collect();
+        for k in 0..CELLS {
+            total += 1;
+            wrong += is_wrong(saw[0][k], saw[1][k], now) as u64;
+            close += (saw[1][k] == now || saw[0][k] == now) as u64;
+        }
+    }
+    (total, wrong, close)
+}
+
+fn main() -> ExitCode {
+    let seconds = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(5);
+    let tests: [(&str, (u64, u64, u64)); 3] = [
+        ("message passing", race(
+            seconds,
+            |x, y, now| { x.store(now, Ordering::Relaxed); y.store(now, Ordering::Release); 0 },
+            |x, y, now| { let flag = y.load(Ordering::Acquire); let data = x.load(Ordering::Relaxed); (flag == now && data != now) as u32 * u32::MAX + (flag == now && data == now) as u32 * now },
+            |_, b, _| b == u32::MAX,
+        )),
+        ("store buffering", race(
+            seconds,
+            |x, y, now| { x.store(now, Ordering::SeqCst); y.load(Ordering::SeqCst) },
+            |x, y, now| { y.store(now, Ordering::SeqCst); x.load(Ordering::SeqCst) },
+            |a, b, now| a != now && b != now,
+        )),
+        ("load buffering", race(
+            seconds,
+            |x, y, now| { let saw = y.load(Ordering::Acquire); x.store(now, Ordering::Release); saw },
+            |x, y, now| { let saw = x.load(Ordering::Acquire); y.store(now, Ordering::Release); saw },
+            |a, b, now| a == now && b == now,
+        )),
+    ];
+    let mut all = 0;
+    for (name, (total, wrong, close)) in &tests {
+        println!("{}: {} races, {} of them close, {} forbidden results", name, total, close, wrong);
+        all += wrong;
+    }
+    if all == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}

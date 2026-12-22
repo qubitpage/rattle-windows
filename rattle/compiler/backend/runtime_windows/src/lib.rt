@@ -38,14 +38,7 @@ pub fn object(
     reserve: u32,
 ) -> Object {
     let (stack, tables) = (defaults.stack_size(), table_bytes(windows_table_space(defaults.table_space())));
-    let linux_start = thread::start(
-        calls.has_clock(),
-        main.symbol(),
-        stack,
-        tables,
-        reserve as i32,
-        fills,
-    );
+    let linux_start = thread::start(calls.has_clock(), main.symbol(), stack, tables, reserve as i32, fills, true);
 
     let mut asm = Assembler::new();
     load_import_table(&mut asm);
@@ -53,25 +46,69 @@ pub fn object(
     asm.append(&linux_start);
     let start = asm.finish_short();
 
+    let spawn = thread::spawn(reserve as i32, None);
+    let mut definitions = routines(start, spawn, tables, reserve, calls);
+    definitions.push(routine(Runtime::Panic, "_panic", panic()));
+    definitions.push(emulation());
+    definitions.append(&mut system_calls(WINDOWS_CALLS, calls));
+    Object::new(definitions, imports(main, fills))
+}
+
+/// The same code for ARM64 Linux, before its translation. Its system calls go to `system_call`, and a thread ends with
+/// `end_thread`. Both are ARM64 code already.
+pub fn arm64_object(
+    main: Declaration,
+    calls: &Calls,
+    fills: &Fills,
+    defaults: RuntimeConfig,
+    reserve: u32,
+    system_call: Vec<u8>,
+    end_thread: Vec<u8>,
+) -> Object {
+    let (stack, tables) = (defaults.stack_size(), table_bytes(defaults.table_space()));
+    let start = thread::start(calls.has_clock(), main.symbol(), stack, tables, reserve as i32, fills, false);
+
+    let spawn = thread::spawn(reserve as i32, Some(Symbol::Runtime(ending())));
+    let mut definitions = routines(start, spawn, tables, reserve, calls);
+    definitions.push(routine(ending(), "_end_thread", Code::new(end_thread, Vec::new())));
+    definitions.push(routine(Runtime::Panic, "_panic", Code::new(vec![0x0f, 0x0b], Vec::new())));
+    definitions.push(routine(emulated(), "_system_call", Code::new(system_call, Vec::new())));
+    Object::new(definitions, imports(main, fills))
+}
+
+/// Whether this item is not x86-64 code in `arm64_object`.
+pub fn is_untranslated(symbol: Symbol) -> bool {
+    symbol == linux::emulation() || symbol == Symbol::Runtime(ending()) || symbol == Symbol::Runtime(Runtime::IgnoreAction)
+}
+
+fn routines(start: Code, spawn: Code, tables: u64, reserve: u32, calls: &Calls) -> Vec<Definition> {
     let mut definitions = vec![
         routine(Runtime::Start, "_start", start),
         routine(Runtime::Overflow, "_overflow", breakpoint()),
         routine(Runtime::MapPages, "_map_pages", pages::map(reserve as i32)),
         routine(Runtime::UnmapPages, "_unmap_pages", pages::unmap()),
-        routine(Runtime::Spawn, "_spawn", thread::spawn(reserve as i32)),
+        routine(Runtime::Spawn, "_spawn", spawn),
         routine(Runtime::Wait, "_wait", futex::wait()),
         routine(Runtime::Wake, "_wake", futex::wake()),
         routine(Runtime::IgnoreAction, "_ignore_action", ignore_action()),
-        routine(Runtime::Panic, "_panic", panic()),
         routine(Runtime::RemapPages, "_remap_pages", pages::remap()),
-        emulation(),
         settings(tables),
         inputs::bounds(),
     ];
     definitions.append(&mut report_if_wanted(calls));
     definitions.append(&mut system_calls(runtime::calls::CALLS, calls));
-    definitions.append(&mut system_calls(WINDOWS_CALLS, calls));
-    Object::new(definitions, imports(main, fills))
+    definitions
+}
+
+fn ending() -> Runtime {
+    Runtime::SystemCall(ItemId::root("_end_thread"))
+}
+
+fn emulated() -> Runtime {
+    match linux::emulation() {
+        Symbol::Runtime(it) => it,
+        _ => Runtime::Panic,
+    }
 }
 
 /// `rcx` gets the address of the runtime's cell (the system-call layer's state, then its TLS index), which the import address table
@@ -84,11 +121,7 @@ fn emulation() -> Definition {
     let mut asm = Assembler::new();
     load_import_table(&mut asm);
     asm.append(&Code::new(blobs::system_call(), Vec::new()));
-    let symbol = match linux::emulation() {
-        Symbol::Runtime(it) => it,
-        _ => Runtime::Panic,
-    };
-    routine(symbol, "_windows_system_call", asm.finish_short())
+    routine(emulated(), "_windows_system_call", asm.finish_short())
 }
 
 /// Windows counts this space as used memory from the start, and Linux only what is touched. So on Windows the default is

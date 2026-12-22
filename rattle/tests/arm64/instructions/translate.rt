@@ -1,0 +1,40 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! translate IN OUT: turns each case that `cases.py` wrote into ARM64 code.
+
+#![dialect(Rust)]
+
+use std::fs;
+
+fn word(b: &[u8], at: usize) -> usize {
+    b[at] as usize | (b[at + 1] as usize) << 8 | (b[at + 2] as usize) << 16 | (b[at + 3] as usize) << 24
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let input = fs::read(&a[1]).unwrap();
+    let mut out = input[0..4].to_vec();
+    let (count, mut at, mut bad) = (word(&input, 0), 4, 0);
+    for k in 0..count {
+        let size = word(&input, at);
+        let code = &input[at + 4..at + 4 + size];
+        at += 4 + size;
+        let length = word(&input, at);
+        let name = &input[at..at + 4 + length];
+        at += 4 + length;
+        let bytes = match arm64::translate(code, &[], k % 2 == 0) {
+            Ok(it) => it.bytes,
+            Err(why) => {
+                bad += 1;
+                println!("{}: {}", String::from_utf8_lossy(&name[4..]), why);
+                Vec::new()
+            }
+        };
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&bytes);
+        out.extend_from_slice(name);
+    }
+    fs::write(&a[2], &out).unwrap();
+    println!("{} cases, {} untranslated", count, bad);
+}

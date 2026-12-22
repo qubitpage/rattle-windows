@@ -14,7 +14,9 @@ Changes in this fork (github.com/qubitpage/rattle-windows)
 - Copyright 2026 Qubitpage (QUBIT PAGE LIMITED), under the Apache License 2.0. This fork of
   github.com/anthropics/rattle, commit 3237c1496bb7566637d2bacf51c67d8c984d4e56, adds a Windows x64 target:
   rattle/compiler/backend/runtime_windows, the PE writer in rattle/compiler/backend/link, rattle/library/windows,
-  rattle/tests/windows, docs/windows and windows-kit, and the changes that they need in the compiler's command line,
+  rattle/tests/windows, docs/windows and windows-kit; and an ARM64 target for Linux and Android:
+  rattle/compiler/backend/arm64, the ARM64 part of rattle/compiler/backend/link, rattle/tests/arm64, docs/android and
+  android-kit; and the changes that they need in the compiler's command line,
   driver, resolver and expander and in the library crates' lists of targets. It is not a product of, or
   endorsed by, Anthropic.
-  README.md is ours; the original is README-ANTHROPIC.md. Research and port: Qubitpage, by Mircea Silviu Rusu.
+  README.md is ours; the original is README-ANTHROPIC.md. Research and ports: Qubitpage, by Mircea Silviu Rusu.

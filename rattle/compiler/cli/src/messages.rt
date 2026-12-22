@@ -214,6 +214,11 @@ pub fn build_error(error: &BuildError, main: &str) -> String {
             allocator_advice(name.as_str())
         ),
         BuildError::Link(error) => link_error(error, main),
+        BuildError::Untranslated(name, why) => format!(
+            "the code of `{}` has no ARM64 translation yet ({}); `--target aarch64-linux` takes no crate that was built with `-O3`",
+            name.as_str(),
+            why
+        ),
         BuildError::ForeignStackTooLarge => String::from(
             "`--foreign-stack` has to be less than 2 GiB",
         ),
