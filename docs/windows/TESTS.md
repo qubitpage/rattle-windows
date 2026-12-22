@@ -54,7 +54,7 @@ The ones that differ, and why:
 | `with_c`: a DLL in C that calls back; `enum_windows`: Windows calls back | right |
 | `paths`: names with `..\`, streams, links and junctions | none leads out of the folder |
 | `soak`, 60 seconds | 7,347 rounds on 2025 and 7,165 on 2022, no failure |
-| `soak`, one hour, on 2022 (version 0.1.0) | 239,437 rounds, no failure; between 464 and 549 MB in use |
+| `soak`, one hour | 436,281 rounds on 2025 and 435,661 on 2022, no failure |
 
 `soak` runs six threads that allocate, fill maps, write and read files, echo data over TCP and start threads, and checks every result. Its memory goes up and down with the random sizes that it asks for: on Linux it was between 169 and 206 MB in 25 minutes. Windows counts what a program sets aside, and Linux what it has touched.
 
