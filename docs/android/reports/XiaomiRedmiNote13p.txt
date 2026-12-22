@@ -1,23 +1,19 @@
 phone: Xiaomi 23090RA98G, Android 15, arm64-v8a,armeabi-v7a,armeabi
 kernel: 5.15.167-android13-8-00014-gbf0a81a7f319-ab13297889 aarch64, pages of 4096 bytes, processor: Mediatek MT6886
-12750 cases, 60 states each
+21380 cases, 60 states each
 instructions: every result is the same as on x86-64
 programs:
 same: 466, different: 0
-soak: 9179 rounds in 45 s, 0 failures
+soak: 8407 rounds in 45 s, 0 failures
 races:
-message passing: 21069824 races, 20830088 of them close, 0 forbidden results
-store buffering: 19824640 races, 19824640 of them close, 0 forbidden results
-load buffering: 27852800 races, 27458304 of them close, 0 forbidden results
+message passing: 17793024 races, 16798179 of them close, 0 forbidden results
+store buffering: 15302656 races, 15302656 of them close, 0 forbidden results
+load buffering: 17104896 races, 15955199 of them close, 0 forbidden results
 speed:
-fib 9227465 92 ms
-map 100003 38 ms
-sort 143065591094790 56 ms
-sum 16.002164 16 ms
-
-The apps, in a second session:
-phone: Xiaomi 23090RA98G, Android 15, arm64-v8a,armeabi-v7a,armeabi
-kernel: 5.15.167-android13-8-00014-gbf0a81a7f319-ab13297889 aarch64, pages of 4096 bytes, processor: Mediatek MT6886
+fib 9227465 96 ms
+map 100003 29 ms
+sort 143065591094790 73 ms
+sum 16.002164 9 ms
 app tasks: crashes of the host: 0
 page shown: Tasks
 page shown: Tasks
@@ -26,13 +22,10 @@ page shown: Tasks
 app phone: crashes of the host: 0
 Hello from Rattle
 folder: /data/data/com.qubitpage.rattle.phone/files
-17984 primes below 200000, by 8 threads in 29 ms
+17984 primes below 200000, by 8 threads in 27 ms
 started 1 times
 Type words, and I count them. An empty line ends the program.
 {"one": 2, "two": 1}
-Bye
-the program ended with 0
-the phone's own network: 2 received
 app sandbox: crashes of the host: 0
 Seccomp: 2
 ok the sandbox's filter
@@ -41,12 +34,12 @@ ok threads
 ok time
 ok memory
 ok packets
-ok names and the web
-panicked at /home/ubuntu/rattle-test/arm/ak/sandbox.rt:123:20:
+panicked at sandbox.rt:123:20:
 index out of bounds
+ok names and the web
 next is a panic
 the program ended with 132
 app soak: crashes of the host: 0
-3820 rounds in 20 s, 0 failures
+3518 rounds in 20 s, 0 failures
 the program ended with 0
 done

@@ -1,24 +1,20 @@
 phone: samsung SM-A256U1, Android 14, arm64-v8a,armeabi-v7a,armeabi
-kernel: 5.10.177-android12-9-27921017-abA256U1UES3AXE2 aarch64, pages of 4096 bytes, processor: Samsung s5e8825
-12750 cases, 60 states each
+kernel: 5.10.198-android12-9-28577532-abA256U1UEU4BXG6 aarch64, pages of 4096 bytes, processor: Samsung s5e8825
+21380 cases, 60 states each
 instructions: every result is the same as on x86-64
 programs:
 same: 466, different: 0
-soak: 5525 rounds in 45 s, 0 failures
+soak: 5534 rounds in 45 s, 0 failures
 races:
-message passing: 20217856 races, 2840492 of them close, 0 forbidden results
-store buffering: 18481152 races, 18481152 of them close, 0 forbidden results
-load buffering: 23789568 races, 10503396 of them close, 0 forbidden results
+message passing: 20971520 races, 1067213 of them close, 0 forbidden results
+store buffering: 19890176 races, 19890176 of them close, 0 forbidden results
+load buffering: 20545536 races, 1652631 of them close, 0 forbidden results
 speed:
-fib 9227465 110 ms
-map 100003 68 ms
-sort 143065591094790 63 ms
-sum 16.002164 18 ms
-
-The apps, in a second session:
-phone: samsung SM-A256U1, Android 14, arm64-v8a,armeabi-v7a,armeabi
-kernel: 5.10.198-android12-9-28577532-abA256U1UEU3BXE5 aarch64, pages of 4096 bytes, processor: Samsung s5e8825
-app tasks: crashes of the host: 0
+fib 9227465 75 ms
+map 100003 69 ms
+sort 143065591094790 71 ms
+sum 16.002164 11 ms
+app tasks: crashes of the host: 1
 page shown: Tasks
 page shown: Tasks
 page shown: Tasks
@@ -26,13 +22,12 @@ page shown: Tasks
 app phone: crashes of the host: 0
 Hello from Rattle
 folder: /data/data/com.qubitpage.rattle.phone/files
-17984 primes below 200000, by 8 threads in 64 ms
+17984 primes below 200000, by 8 threads in 21 ms
 started 1 times
 Type words, and I count them. An empty line ends the program.
 {"one": 2, "two": 1}
 Bye
 the program ended with 0
-the phone's own network: 2 received
 app sandbox: crashes of the host: 0
 Seccomp: 2
 ok the sandbox's filter
@@ -41,12 +36,12 @@ ok threads
 ok time
 ok memory
 ok packets
+panicked at sandbox.rt:123:20:
+index out of bounds
 ok names and the web
 next is a panic
-panicked at /home/ubuntu/rattle-test/arm/ak/sandbox.rt:123:20:
-index out of bounds
 the program ended with 132
 app soak: crashes of the host: 0
-2359 rounds in 20 s, 0 failures
+2325 rounds in 20 s, 0 failures
 the program ended with 0
 done

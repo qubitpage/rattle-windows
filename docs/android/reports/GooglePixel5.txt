@@ -1,23 +1,19 @@
 phone: Google Pixel 5, Android 11, arm64-v8a,armeabi-v7a,armeabi
 kernel: 4.19.160-g85b17737b5f2-ab7508408 aarch64, pages of 4096 bytes, processor:  
-12750 cases, 60 states each
+21380 cases, 60 states each
 instructions: every result is the same as on x86-64
 programs:
 same: 466, different: 0
-soak: 5119 rounds in 45 s, 0 failures
+soak: 5719 rounds in 45 s, 0 failures
 races:
-message passing: 25165824 races, 1357333 of them close, 0 forbidden results
-store buffering: 28901376 races, 28901376 of them close, 0 forbidden results
-load buffering: 32145408 races, 28079647 of them close, 0 forbidden results
+message passing: 29720576 races, 349114 of them close, 0 forbidden results
+store buffering: 31064064 races, 31064064 of them close, 0 forbidden results
+load buffering: 28966912 races, 25778980 of them close, 0 forbidden results
 speed:
-fib 9227465 93 ms
-map 100003 75 ms
-sort 143065591094790 82 ms
-sum 16.002164 20 ms
-
-The apps, in a second session:
-phone: Google Pixel 5, Android 11, arm64-v8a,armeabi-v7a,armeabi
-kernel: 4.19.160-g85b17737b5f2-ab7508408 aarch64, pages of 4096 bytes, processor:  
+fib 9227465 69 ms
+map 100003 40 ms
+sort 143065591094790 75 ms
+sum 16.002164 11 ms
 app tasks: crashes of the host: 0
 page shown: Tasks
 page shown: Tasks
@@ -26,11 +22,10 @@ page shown: Tasks
 app phone: crashes of the host: 0
 Hello from Rattle
 folder: /data/data/com.qubitpage.rattle.phone/files
-17984 primes below 200000, by 8 threads in 31 ms
+17984 primes below 200000, by 8 threads in 40 ms
 started 1 times
 Type words, and I count them. An empty line ends the program.
 {"one": 2, "two": 1}
-the phone's own network: 2 received
 app sandbox: crashes of the host: 0
 Seccomp: 2
 ok the sandbox's filter
@@ -41,10 +36,10 @@ ok memory
 ok packets
 ok names and the web
 next is a panic
-panicked at /home/ubuntu/rattle-test/arm/ak/sandbox.rt:123:20:
+panicked at sandbox.rt:123:20:
 index out of bounds
 the program ended with 132
 app soak: crashes of the host: 0
-2034 rounds in 20 s, 0 failures
+2411 rounds in 20 s, 0 failures
 the program ended with 0
 done

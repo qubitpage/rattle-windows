@@ -1,6 +1,6 @@
 # What we tested on Android and ARM64
 
-Results of version 0.2.0, 22 December 2026. They are tests, not proofs. The compiler makes x86-64 code, and a [translator](../../rattle/compiler/backend/arm64) turns it into ARM64 code while linking, so we compare everything with what x86-64 does.
+Results of version 0.3.0, 22 December 2026. They are tests, not proofs. The compiler makes x86-64 code, and a [translator](../../rattle/compiler/backend/arm64) turns it into ARM64 code while linking, so we compare everything with what x86-64 does.
 
 ## Where
 
@@ -38,9 +38,9 @@ The same 466 programs as [for Windows](../windows/TESTS.md#anthropics-test-progr
 
 ## Every instruction
 
-[`cases.py`](../../rattle/tests/arm64/instructions/cases.py) writes 12,750 pieces of code from about 550 forms of instruction, with registers, sizes and addresses at random: everything that the translator knows. Each runs from 60 random states on a real x86-64 processor and, translated, on ARM64. Then all registers, the flags that matter and the memory must be equal.
+[`cases.py`](../../rattle/tests/arm64/instructions/cases.py) writes 21,380 pieces of code from about 1,130 forms of instruction, with registers, sizes and addresses at random: everything that the translator knows. Each runs from 60 random states on a real x86-64 processor and, translated, on ARM64. Then all registers, the flags that matter and the memory must be equal.
 
-- 765,000 comparisons on Graviton3, on 16 KiB pages and on each phone: **all equal**.
+- 1,282,800 comparisons on Graviton3, on 16 KiB pages and on each phone: **all equal**.
 - 1.7 million more with other random numbers, in an emulator: all equal.
 - To check the check, we planted wrong instructions in the translator. It found them.
 
@@ -53,8 +53,12 @@ x86-64 shows other threads the stores of a thread in order. ARM64 doesn't, and c
 | | Races | Forbidden results |
 |---|---|---|
 | Graviton3, the translator's barriers taken out | 19 million | **941** |
-| Graviton3 | 357 million | **0** |
-| The 8 phones together | 1080 million | **0** |
+| Graviton3 | 2,073 million | **0** |
+| The 8 phones together | 1,060 million | **0** |
+
+## C libraries
+
+120 C functions with random types, each called from Rattle and each calling back into Rattle, with structs, floats, `__int128` and four threads, built with three random seeds, without optimization and with `-O3`: 0 wrong of 720 on Graviton3.
 
 ## Heavy use
 
@@ -62,18 +66,18 @@ x86-64 shows other threads the stores of a thread in order. ARM64 doesn't, and c
 
 | | Time | Rounds | Failures |
 |---|---|---|---|
-| Graviton3 | 1 hour | 2,195,552 | 0 |
-| Linux with 16 KiB pages | 1 minute | 2,805 | 0 |
-| Google Pixel 11 Pro | 45 seconds | 12,446 | 0 |
-| Samsung Galaxy S26 | 45 seconds | 22,195 | 0 |
-| Xiaomi Redmi Note 13+ | 45 seconds | 9,179 | 0 |
-| Samsung Galaxy A25 | 45 seconds | 5,525 | 0 |
-| Xiaomi 13 | 45 seconds | 16,770 | 0 |
-| Google Pixel 6 | 45 seconds | 10,595 | 0 |
-| Google Pixel 5 | 45 seconds | 5,119 | 0 |
-| Google Pixel 3 | 45 seconds | 9,660 | 0 |
+| Graviton3 | 1 hour | 1,841,640 | 0 |
+| Linux with 16 KiB pages | 1 minute | 1,147 | 0 |
+| Google Pixel 11 Pro | 45 seconds | 12,440 | 0 |
+| Samsung Galaxy S26 | 45 seconds | 21,784 | 0 |
+| Xiaomi Redmi Note 13+ | 45 seconds | 8,407 | 0 |
+| Samsung Galaxy A25 | 45 seconds | 5,534 | 0 |
+| Xiaomi 13 | 45 seconds | 15,916 | 0 |
+| Google Pixel 6 | 45 seconds | 8,897 | 0 |
+| Google Pixel 5 | 45 seconds | 5,719 | 0 |
+| Google Pixel 3 | 45 seconds | 9,038 | 0 |
 
-In that hour the memory in use stayed between 144 and 191 MB.
+With version 0.2.0 we also watched the memory during such an hour: it stayed between 144 and 191 MB.
 
 ## Apps
 
@@ -81,10 +85,12 @@ On each phone we installed four apps made with [`build-apk.sh`](../../android-ki
 
 | App | What it checks | Result |
 |---|---|---|
-| `tasks` | Its pages open, two tasks typed on the phone's keyboard, the app stopped and opened again | right on all 8 |
+| `tasks` | Its pages open, two tasks typed on the phone's keyboard, the app stopped and opened again | right on all 8. (On the Galaxy A25 the *test's* tool that reads the screen, `uiautomator`, crashed once, and its report counts that) |
 | `phone` | A console app that reads what is typed | right on all 8 |
 | [`sandbox`](../../rattle/tests/arm64/android/sandbox.rt) | Inside Android's sandbox and its filter of system calls: files, folders, threads, time, memory, UDP, names, a web page, a panic | all pass on all 8 |
 | `soak` | 20 seconds of the above inside an app | no failure on all 8 |
+
+An app bundle (`.aab`) of `tasks` was turned into APKs by Google's `bundletool` and installed on an Android 15 emulator: it opens and its back button works. **Google Play itself has not reviewed one.**
 
 ![The task list on the eight phones, from Android 10 to 17](phones.png)
 
@@ -96,15 +102,15 @@ Small programs, in milliseconds. They show only that the code is translated to s
 
 | | Fibonacci (35) | A map of 100,003 | Sort | Sum of floats |
 |---|---|---|---|---|
-| Graviton3 | 59 | 28 | 54 | 18 |
-| Google Pixel 11 Pro | 144 | 30 | 41 | 13 |
-| Samsung Galaxy S26 | 88 | 13 | 22 | 13 |
-| Xiaomi Redmi Note 13+ | 92 | 38 | 56 | 16 |
-| Samsung Galaxy A25 | 110 | 68 | 63 | 18 |
-| Xiaomi 13 | 51 | 19 | 43 | 14 |
-| Google Pixel 6 | 122 | 26 | 50 | 18 |
-| Google Pixel 5 | 93 | 75 | 82 | 20 |
-| Google Pixel 3 | 131 | 86 | 111 | 26 |
+| Graviton3 | 43 | 19 | 58 | 8 |
+| Google Pixel 11 Pro | 121 | 22 | 64 | 6 |
+| Samsung Galaxy S26 | 38 | 5 | 19 | 5 |
+| Xiaomi Redmi Note 13+ | 96 | 29 | 73 | 9 |
+| Samsung Galaxy A25 | 75 | 69 | 71 | 11 |
+| Xiaomi 13 | 45 | 20 | 46 | 7 |
+| Google Pixel 6 | 102 | 47 | 108 | 16 |
+| Google Pixel 5 | 69 | 40 | 75 | 11 |
+| Google Pixel 3 | 113 | 43 | 104 | 22 |
 
 The typed task "Buy milk" became "But milk" on the Pixel 3: its keyboard corrects words. In the first round, the Pixel 11 Pro had no Wi-Fi when the sandbox test asked for a name, and the app said that no name server answered; with Wi-Fi back it passed.
 

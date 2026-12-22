@@ -29,7 +29,14 @@ fn main() {
 
 ## Start
 
-The compiler runs on x86-64 Linux or in WSL 2 on Windows. You don't have to build it:
+You don't have to build the compiler. **On Windows**, unpack [`rattle-for-windows.zip`](https://qubitpage.com/downloads/rattle-windows/rattle-for-windows.zip), and in its folder:
+
+```powershell
+.\build examples\hello.rt      # hello.exe, a console program
+.\build examples\notes.rt      # notes.exe, a notepad with Windows' own controls
+```
+
+**On x86-64 Linux, or in WSL 2:**
 
 ```sh
 curl -LO https://qubitpage.com/downloads/rattle-windows/rattle-windows-kit.tar.xz
@@ -48,6 +55,8 @@ cd android
 adb install tasks.apk
 ```
 
+`AAB=1` makes the `.aab` for Google Play too.
+
 **[The Android guide](android-kit/GUIDE.md)** explains it: the app's screens are pages that your Rattle program serves inside the app, or a console.
 
 ## What you can make with it
@@ -60,6 +69,7 @@ adb install tasks.apk
 | Programs that use HTTPS | [`https_get.rt`](windows-kit/examples/https_get.rt) |
 | Anything in Windows' own API | [Calling any Windows function](windows-kit/GUIDE.md#calling-any-windows-function) |
 | Android apps | [`tasks.rt`](android-kit/examples/tasks.rt), [`phone.rt`](android-kit/examples/phone.rt) |
+| Programs with C code, or that Windows calls back | [`with_c`](windows-kit/examples/with_c), [`enum_windows.rt`](windows-kit/examples/enum_windows.rt) |
 | Programs for ARM64 Linux | the same sources, with `TARGET=aarch64-linux ./build.sh` |
 | A product | [Carpathron Code Check](https://qubitpage.com/software/carpathron-code-check), written entirely in Rattle with this port |
 
@@ -88,7 +98,8 @@ We build **Anthropic's own test programs** twice from the same source, for Linux
 | The system layer's own checks | 83 of 83 | 83 of 83 |
 | Examples and the guide's programs | all pass | all pass |
 | A web server, 3,200 visits from 8 visitors at once | all answered | all answered |
-| Threads, memory, files and TCP together, for a minute | about 4,000 rounds, no failure | about 4,000 rounds, no failure |
+| The compiler on Windows makes the same bytes as on Linux | all 466 programs | all 466 programs |
+| Threads, memory, files and TCP together, for a minute | 7,347 rounds, no failure | 7,165 rounds, no failure |
 
 The 4 that differ do so because the systems do: 2 use Unix sockets, which Windows' port doesn't have, 1 prints the default time to live of packets, and 1 asks how Windows places memory.
 
@@ -99,8 +110,8 @@ On ARM64, the same 466 programs, compared in the same way:
 | | AWS Graviton3 | 8 phones, Android 10 to 17 |
 |---|---|---|
 | **The same as on x86-64 Linux** | **466** | **466 on each** |
-| Every instruction form that the translator knows, compared with a real x86-64 processor | 765,000 comparisons, all equal | the same, on each |
-| Races between processors that ARM64 would show and x86-64 forbids | 0 in 357 million | 0 in 1,080 million |
+| Every instruction form that the translator knows, compared with a real x86-64 processor | 1,282,800 comparisons, all equal | the same, on each |
+| Races between processors that ARM64 would show and x86-64 forbids | 0 in 2,073 million | 0 in 1,060 million |
 
 ![An app written in Rattle on eight phones, from Android 10 to 17](docs/android/phones.png)
 
@@ -113,21 +124,25 @@ On ARM64, the same 466 programs, compared in the same way:
 | | Anthropic's Rattle | This fork |
 |---|---|---|
 | Target | `x86_64-linux` | adds `x86_64-windows` ([`--target`, `#![targets(…)]`, `cfg`](rattle/compiler/resolve/src/collect/options.rt)) and `--target aarch64-linux`, which is Android's too |
-| Executable | ELF | adds a PE32+ writer, with ASLR and DEP ([`pe.rt`](rattle/compiler/backend/link/src/pe.rt)) |
+| Executable | ELF | adds a PE32+ writer, with ASLR and DEP ([`pe.rt`](rattle/compiler/backend/codegen/targets/src/pe.rt)) |
 | Runtime | Linux system calls | adds one that carries the same calls out with documented functions of Windows ([`runtime_windows`](rattle/compiler/backend/runtime_windows)): memory, threads, locks, files, folders, pipes, time, sockets, DNS |
-| ARM64 | — | adds [a translator](rattle/compiler/backend/arm64) from the compiler's x86-64 code to ARM64, function by function when linking, with ARM64's weaker memory order taken care of; [an ARM64 linker](rattle/compiler/backend/link/src/arm64.rt) (16 KiB pages); and the system calls of ARM64 Linux and Android |
-| Android apps | — | [`android-kit`](android-kit): a script that makes a signed `.apk`, and the small host app that shows the program |
+| ARM64 | — | adds [a translator](rattle/compiler/backend/arm64) from the compiler's x86-64 code to ARM64, function by function when linking, with ARM64's weaker memory order taken care of; [an ARM64 linker](rattle/compiler/backend/codegen/targets/src/elf_arm64.rt) (16 KiB pages); and the system calls of ARM64 Linux and Android |
+| C code | static, on x86-64 Linux | adds DLLs and callbacks with Microsoft's convention on Windows, and C on ARM64 Linux ([`abi/ffi`](rattle/compiler/backend/abi/ffi)) |
+| `-O3` | x86-64 Linux | also for Windows and ARM64 |
+| The compiler itself | a Linux program | also [a Windows one](rattle/compiler/cli/windows), written in Rattle |
+| Proofs | to an x86-64 Linux executable | adds the step [`compile`](docs/proof/README.md), from verified MIR to any target, and [a proof with Z3](rattle/tests/arm64/proof) of the translation to ARM64 |
+| Android apps | — | [`android-kit`](android-kit): a script that makes a signed `.apk` or `.aab`, and the small host app that shows the program |
 | Start | from Linux's stack | Windows' command line and environment, a check of the processor |
 | Windows' API | — | the [`windows`](rattle/library/windows/src/lib.rt) crate: any function of any DLL, windows, messages, painting |
 | Tests | Linux | adds [`tests/windows`](rattle/tests/windows) and [`tests/arm64`](rattle/tests/arm64): the comparisons with x86-64 Linux |
 
-The language, the type checker, the optimizer, the standard library's code and all the proofs are Anthropic's, unchanged.
+The language, the type checker, the optimizer, the standard library's code and the proofs are Anthropic's. **All 306 checks of the compiler's own proofs still pass**; what we add lies outside them, so the command `rattle` as a whole has no verdict here ([details](docs/proof/README.md#the-compiler-itself)).
 
 ## What is not there
 
-- **No proof covers Windows or ARM64.** Rattle's theorems are about x86-64 Linux processes. The Windows runtime and the ARM64 translator are tested, not verified, and their programs are built with `--unproved`.
-- Linking C libraries, `-O3` for Windows and ARM64, `.aab` files for Google Play, and running the compiler on Windows without WSL.
-- It has not been security audited. Like Rattle itself, it is a research preview.
+- **No proof reaches a Windows or ARM64 executable from end to end.** What can be proved is: a program's verified form (MIR), with Rattle's own `verdict`, and the ARM64 translator's work piece by piece, with Z3. The code generator for Windows, the system layers and the linkers are tested, not verified. [Exactly what is proved, and on what assumptions →](docs/proof/README.md)
+- **No independent security audit.** We made [our own review](docs/security/REVIEW.md), and 0.3.0 fixes the ten problems that it found in 0.2. Like Rattle itself, this is a research preview.
+- Windows on ARM, macOS and iOS; C code in Android apps.
 
 More in the guides: [Windows](windows-kit/GUIDE.md#what-is-missing), [Android](android-kit/GUIDE.md#what-is-missing).
 

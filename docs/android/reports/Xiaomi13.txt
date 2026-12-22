@@ -1,23 +1,19 @@
 phone: Xiaomi 2211133G, Android 13, arm64-v8a,armeabi-v7a,armeabi
-kernel: 5.15.74-android13-8-00049-g8945ccdb2203-ab9500309 aarch64, pages of 4096 bytes, processor: QTI SM8550
-12750 cases, 60 states each
+kernel: 5.15.41-android13-8-00001-g09a01ddd94c6-ab9372691 aarch64, pages of 4096 bytes, processor: QTI SM8550
+21380 cases, 60 states each
 instructions: every result is the same as on x86-64
 programs:
 same: 466, different: 0
-soak: 16770 rounds in 45 s, 0 failures
+soak: 15916 rounds in 45 s, 0 failures
 races:
-message passing: 60686336 races, 56303374 of them close, 0 forbidden results
-store buffering: 59473920 races, 59473920 of them close, 0 forbidden results
-load buffering: 72843264 races, 72204689 of them close, 0 forbidden results
+message passing: 27721728 races, 7888760 of them close, 0 forbidden results
+store buffering: 24543232 races, 24543232 of them close, 0 forbidden results
+load buffering: 25853952 races, 25752569 of them close, 0 forbidden results
 speed:
-fib 9227465 51 ms
-map 100003 19 ms
-sort 143065591094790 43 ms
-sum 16.002164 14 ms
-
-The apps, in a second session:
-phone: Xiaomi 2211133G, Android 13, arm64-v8a,armeabi-v7a,armeabi
-kernel: 5.15.41-android13-8-00015-gde2a4c25826b-ab9439604 aarch64, pages of 4096 bytes, processor: QTI SM8550
+fib 9227465 45 ms
+map 100003 20 ms
+sort 143065591094790 46 ms
+sum 16.002164 7 ms
 app tasks: crashes of the host: 0
 page shown: Tasks
 page shown: Tasks
@@ -26,11 +22,10 @@ page shown: Tasks
 app phone: crashes of the host: 0
 Hello from Rattle
 folder: /data/data/com.qubitpage.rattle.phone/files
-17984 primes below 200000, by 8 threads in 10 ms
+17984 primes below 200000, by 8 threads in 15 ms
 started 1 times
 Type words, and I count them. An empty line ends the program.
 {"one": 2, "two": 1}
-the phone's own network: 2 received
 app sandbox: crashes of the host: 0
 Seccomp: 2
 ok the sandbox's filter
@@ -40,11 +35,11 @@ ok time
 ok memory
 ok packets
 ok names and the web
-panicked at /home/ubuntu/rattle-test/arm/ak/sandbox.rt:123:20:
+panicked at sandbox.rt:123:20:
 next is a panic
 index out of bounds
 the program ended with 132
 app soak: crashes of the host: 0
-7751 rounds in 20 s, 0 failures
+7496 rounds in 20 s, 0 failures
 the program ended with 0
 done
