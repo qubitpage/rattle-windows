@@ -36,14 +36,14 @@ These are in 0.2.0 and earlier. **Programs built with those should be built agai
 
 - **Random calls to the Windows system layer** (`harness.exe fuzz SEED COUNT`). Each buffer ends at a page that can't be touched, and its start is watched. Names are made at random of `..`, `/`, `\`, `:`, drives, devices and letters, and all that a program couldn't see through are opened, renamed, deleted and made into folders. 169,000 calls and about 127,000 names in seven runs: nothing was written outside a buffer, and nothing changed outside the folder. That was under Wine. Then 240,000 calls more on each of Windows Server 2022 and 2025, after number 10 above was fixed: again nothing.
 - **The same with the layer of 0.2.0**, to see whether the test sees anything: 22 and 29 changes outside the folder in two runs of 40,000.
-- **The translator**: random instructions compared with a real processor, and [a proof of each piece with Z3](../proof/README.md).
+- **The translator**: random instructions compared with a real processor, and [proofs with Z3](../proof/README.md) of each piece and of finished files.
 - **Calls between Rattle and C**: 100 to 120 functions at a time with random types, in both directions, with callbacks and four threads, for x86-64 Linux, ARM64 and Windows.
 - **150 broken DLLs** given to the compiler: it refused or accepted each, and none crashed it.
 - **What is in the files**: no part of an `.exe` or an ELF file is both writable and executable; an `.exe` is made for ASLR with 64 bits and for DEP.
 
 ## What you should know
 
-- **The proofs don't cover the ports.** See [what is proved](../proof/README.md).
+- **The proofs cover the ports only in part.** See [what is proved](../proof/README.md).
 - **`unsafe` stays unsafe**: calls to DLLs and to C can do anything.
 - **The other DLLs that a program names** with `--dll` are looked for by Windows in its usual order, beside the program first. Don't run a program from a folder where others can write.
 - **Windows' own rules for names still hold**: `FILE` and `file` are the same file, and dots and spaces at a name's end don't count. A program that compares names must know that.

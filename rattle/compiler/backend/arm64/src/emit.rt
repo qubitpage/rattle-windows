@@ -91,6 +91,8 @@ pub struct Emitter {
     words: Vec<u32>,
     /// Whether any access may be one that other threads count on. If not, only the two forms of an atomic one are.
     is_shared: bool,
+    /// Whether the function takes an address in its frame, so that what is there may be another thread's too.
+    pub is_lent: bool,
     /// Whether a branch with a condition reaches all of the code.
     is_short: bool,
     /// Whether an operation on a single leaves the rest of its first operand in the result, as the optimizing generator counts on.
@@ -121,7 +123,7 @@ fn size_code(width: u8) -> u32 {
 
 impl Emitter {
     pub fn new(references: usize, is_shared: bool, is_exact: bool, is_short: bool) -> Emitter {
-        Emitter { out: Vec::new(), flags: Flags::Unknown, fixes: Vec::new(), words: vec![0; references], is_shared, is_short, is_exact, is_joined: false, pool: 0 }
+        Emitter { out: Vec::new(), flags: Flags::Unknown, fixes: Vec::new(), words: vec![0; references], is_shared, is_lent: false, is_short, is_exact, is_joined: false, pool: 0 }
     }
 
     pub fn here(&self) -> u32 {
@@ -368,18 +370,20 @@ impl Emitter {
         self.memory(0, true, width, a, t);
     }
 
+    /// Whether it is in the frame, and no other thread has its address.
+    fn is_kept(&self, a: Address) -> bool {
+        a.base == RSP && !self.is_lent
+    }
+
     fn after_load(&mut self, a: Address, may_be_atomic: bool) {
-        if if self.is_shared { !is_own(a) } else { may_be_atomic && a.base != RSP } {
+        if if self.is_shared { !is_own(a) } else { may_be_atomic && !self.is_kept(a) } {
             self.put(0xd503_39bf); // dmb ishld: before every later load and store
         }
     }
 
     fn before_store(&mut self, a: Address, may_be_atomic: bool) {
-        if self.is_shared {
-            if !is_own(a) {
-                self.put(0xd503_3abf); // dmb ishst
-            }
-        } else if may_be_atomic && a.base != RSP {
+        if if self.is_shared { !is_own(a) } else { may_be_atomic && !self.is_kept(a) } {
+            // The full one: it also keeps a load from the thread's own stack, which has none, before the store.
             self.barrier();
         }
     }

@@ -4,6 +4,8 @@
 #   ./build.sh examples/clicks.rt my-app    makes my-app.exe
 #   TARGET=x86_64-linux ./build.sh FILE     makes a Linux program
 #   TARGET=aarch64-linux ./build.sh FILE    makes one for ARM64 Linux, and for Android's command line
+#   TARGET=aarch64-macos ./build.sh FILE    makes one for a Mac with an Apple processor (FILE.dylib, if the name ends so)
+#   TARGET=aarch64-ios ./build.sh FILE      makes a library for an iPhone app, see apple/GUIDE.md; also aarch64-ios-simulator
 #   LEVEL=-O3 ./build.sh FILE               makes faster code, for a release
 #   C="one.c two.c" ./build.sh FILE         links these C files too: for Windows as NAME-c.dll, which goes beside the .exe
 #   DLLS="some.dll ucrtbase.dll:puts,atof"  with TARGET for Windows, DLLs to call: a file, a .def file, or a name and functions
@@ -11,11 +13,11 @@
 # A program of several files: give the file with `main`; the others are found through its `mod` lines.
 set -e
 KIT="$(cd "$(dirname "$0")" && pwd)"
-[ -f "$1" ] || { sed -n '2,11p' "$0"; exit 2; }
+[ -f "$1" ] || { sed -n '2,13p' "$0"; exit 2; }
 SOURCE="$1"; NAME="${2:-$(basename "${SOURCE%.*}")}"; TARGET="${TARGET:-x86_64-windows}"
 CRATE="$(basename "$NAME" | tr -c 'A-Za-z0-9_\n' '_')"
 CRATES=core,os,access,global,alloc,heap,std; USES=core,std; LIBS=(); FOREIGN=()
-if [ "$TARGET" = aarch64-linux ]; then
+if [ "${TARGET%%-*}" = aarch64 ]; then
   # The library is compiled along, from its source: about a second.
   below=
   for c in ${CRATES//,/ }; do LIBS+=("$c=$KIT/library/$c/src/lib.rt$below"); below="$below,$c"; done

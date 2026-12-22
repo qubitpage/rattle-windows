@@ -3,7 +3,7 @@
 #   build examples\clicks.rt my-app         makes my-app.exe
 #   build FILE -Level O3                    makes faster code, for a release
 #   build FILE -Dll "some.dll,user32.dll:EnumWindows,IsWindowVisible"   lets it call DLLs: a file, a .def file, or a name with functions
-#   build FILE -Target aarch64-linux        makes one for ARM64 Linux, and for Android's command line; also x86_64-linux
+#   build FILE -Target aarch64-linux        makes one for ARM64 Linux, and for Android's command line; also aarch64-macos, x86_64-linux
 # A program of several files: give the file with `main`; the others are found through its `mod` lines.
 param([string]$Source, [string]$Name = "", [string]$Level = "", [string[]]$Dll = @(), [string]$Target = "x86_64-windows")
 $ErrorActionPreference = "Stop"
@@ -14,7 +14,7 @@ $crate = [regex]::Replace([IO.Path]::GetFileName($Name), "[^A-Za-z0-9_]", "_")
 $crates = @("core", "os", "access", "global", "alloc", "heap", "std"); $uses = "core,std"; $libs = @(); $below = ""
 foreach ($c in $crates) {
   # For ARM64 the library is compiled along, from its source.
-  if ($Target -eq "aarch64-linux") { $libs += "$c=$kit/library/$c/src/lib.rt$below"; $below += ",$c" } else { $libs += "$c=$kit/lib/$c.rti" }
+  if ($Target -like "aarch64-*") { $libs += "$c=$kit/library/$c/src/lib.rt$below"; $below += ",$c" } else { $libs += "$c=$kit/lib/$c.rti" }
 }
 $files = @(Get-Item -LiteralPath $Source)
 if (Select-String -LiteralPath $Source -Pattern '^ *(pub )?mod ' -Quiet) { $files = @(Get-ChildItem -LiteralPath (Split-Path -Parent (Resolve-Path -LiteralPath $Source)) -Recurse -Filter *.rt) }

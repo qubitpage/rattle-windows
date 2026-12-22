@@ -119,7 +119,7 @@ The typed task "Buy milk" became "But milk" on the Pixel 3: its keyboard correct
 
 - Phones with processors other than those above, tablets, Chromebooks and TVs.
 - Days of continuous use: an hour is the longest.
-- Rattle's tests that need Linux on x86-64 (`tests/programs/linux`), and those with proofs: no proof covers ARM64.
+- Rattle's tests that need Linux on x86-64 (`tests/programs/linux`), and those with proofs. What is proved for ARM64 is on [its own page](../proof/README.md).
 
 ## What we found and fixed
 

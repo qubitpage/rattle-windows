@@ -7,7 +7,7 @@ X86 is a file of cases.py's, and ARM64 what translate.rt makes of it. What each 
 the two processors (pyvex), so an error would have to be in both that and the translator to go unseen. Arithmetic on floats is a
 function that the solvers know nothing of but its name: the proof is that both sides give the same operands to the same IEEE operation, with
 the default rounding, up to which NaN comes out. Each piece runs alone, so this says nothing of other threads."""
-import collections, re, struct, sys, time
+import collections, functools, re, struct, sys, time
 import archinfo, pyvex, z3
 from z3 import BitVecVal as V, Extract, Concat, If, ZeroExt, SignExt, LShR, UDiv, URem, simplify
 X, A = archinfo.ArchAMD64(), archinfo.ArchAArch64()
@@ -112,6 +112,15 @@ def population(v):
         parts = [z3.BitVec(f"count{k}", 8) for k in range(w // 8)]; solver.add([z3.ULE(x, 8) for x in parts]); shifts = [k for k in (8, 16, 32) if k < w]
         assert solver.check(pairwise(join(parts), shifts) != ZeroExt(w - 8, by_bytes(parts))) == z3.unsat; LEMMAS.add(w)
     return ZeroExt(w - 8, by_bytes([set_bits(x) for x in lanes(v, 8)]))
+def sum_of_8(parts):
+    """The sum of 8 bytes, in the order of ARM64's `uaddlp`: pairs, then pairs of those. It is proved here, once for each step, that a sum of
+    two fits in twice the bits, whatever it is extended to; the rest is that sums can be taken in any order."""
+    w = 8
+    while w < 64:
+        if ("sum", w) not in LEMMAS:
+            x, y = z3.BitVecs("x y", w); solver = z3.Solver(); assert solver.check(ZeroExt(64 - w, x) + ZeroExt(64 - w, y) != (ZeroExt(64 - 2 * w, ZeroExt(w, x) + ZeroExt(w, y)) if w < 32 else ZeroExt(w, x) + ZeroExt(w, y))) == z3.unsat; LEMMAS.add(("sum", w))
+        parts = [ZeroExt(w, x) + ZeroExt(w, y) for x, y in zip(parts[::2], parts[1::2])]; w *= 2
+    return parts[0]
 def place(is_deposit, k, src, mask, r, at):
     """What `pdep` and `pext` do for place `k` of the mask, once `at` places below it were set."""
     m = LShR(mask, k) & 1; return r | ((LShR(src, at) & m) << k if is_deposit else (LShR(src, k) & m) << at), at + m
@@ -128,7 +137,7 @@ def helper(name, a):
         for k in range(64): r, at = place(name[-1] == "p", k, src, mask, r, at)
         return r
     if name == "amd64g_calculate_mmx_pmaddwd": x, y = lanes(a[0], 16), lanes(a[1], 16); p = [SignExt(16, u) * SignExt(16, v) for u, v in zip(x, y)]; return Concat(p[2] + p[3], p[0] + p[1])
-    if name == "amd64g_calculate_mmx_psadbw": return z3.Sum([ZeroExt(56, If(z3.UGT(u, v), u - v, v - u)) for u, v in zip(lanes(a[0], 8), lanes(a[1], 8))])
+    if name == "amd64g_calculate_mmx_psadbw": return sum_of_8([If(z3.UGT(u, v), u - v, v - u) for u, v in zip(lanes(a[0], 8), lanes(a[1], 8))])
     raise Unknown(f"helper {name}")
 # ---------------------------------------------------------------- the operations
 def compare(a, b): x, y = fp(a), fp(b); return If(z3.Or(z3.fpIsNaN(x), z3.fpIsNaN(y)), V(0x45, 32), If(z3.fpLT(x, y), V(1, 32), If(z3.fpEQ(x, y), V(0x40, 32), V(0, 32))))
@@ -150,6 +159,13 @@ def quotient(x, y):
     w = x.size(); h = w // 2; x, y = simplify(x), simplify(y); upper = lambda v: simplify(Extract(w - 1, h, v))
     if w == 64 and z3.is_bv_value(upper(x)) and z3.is_bv_value(upper(y)) and upper(x).as_long() == upper(y).as_long() == 0: return ZeroExt(h, UDiv(Extract(h - 1, 0, x), Extract(h - 1, 0, y)))
     return UDiv(x, y)
+def signed_quotient(x, y):
+    """With one. Numbers of 64 bits that are numbers of 32 with their sign have the quotient of those, but for the one that needs a bit more (y isn't 0; `control.py` checks this for fewer bits)."""
+    w = x.size(); h = w // 2; x, y = simplify(x), simplify(y)
+    for v in (x, y):
+        z = z3.Solver(); z.set("timeout", 2000)
+        if w != 64 or z.check(Extract(w - 1, h, v) != Extract(h - 1, 0, v) >> h - 1) != z3.unsat: return x / y
+    a, b = simplify(Extract(h - 1, 0, x)), simplify(Extract(h - 1, 0, y)); return If(z3.And(a == V(1 << h - 1, h), b == V(-1, h)), V(1 << h - 1, w), SignExt(h, a / b))
 def operate(op, a):
     o = op[4:]; m = re.fullmatch(r"(Add|Sub|Mul|And|Or|Xor)(8|16|32|64)", o)
     if m: x, y = a; return {"Add": lambda: x + y, "Sub": lambda: x - y, "Mul": lambda: x * y, "And": lambda: x & y, "Or": lambda: x | y, "Xor": lambda: x ^ y}[m[1]]()
@@ -189,7 +205,7 @@ def operate(op, a):
         if w == 64 and not signed: GIVEN.append(z3.ULT(Extract(127, 64, n), d))
         q = n / d2 if signed else UDiv(n, d2); r = n - q * d2; return Concat(Extract(w - 1, 0, r), Extract(w - 1, 0, q))
     m = re.fullmatch(r"Div([SU])(32|64)", o)
-    if m: x, y = a; return If(y == 0, V(0, y.size()), x / y if m[1] == "S" else quotient(x, y))
+    if m: x, y = a; return If(y == 0, V(0, y.size()), signed_quotient(x, y) if m[1] == "S" else quotient(x, y))
     m = re.fullmatch(r"(Clz|Ctz|PopCount)(Nat)?(32|64)", o)
     if m:
         if m[1] == "PopCount": return z3.Sum([ZeroExt(a[0].size() - 1, Extract(k, k, a[0])) for k in range(int(m[3]))])
@@ -325,20 +341,23 @@ def operate(op, a):
     if o == "GetMSBs8x16": return join([Extract(7, 7, x) for x in lanes(a[0], 8)])
     raise Unknown(op)
 # ---------------------------------------------------------------- running a piece of code
+TABLE = None     # for linked.py: the ways that a jump through a register can go, if it is by a table
 BASE = 0x100000; STACK = 0x7ffe_0008_0000; S0 = z3.Array("stack", z3.BitVecSort(64), z3.BitVecSort(8))
 class State:
-    def __init__(s, regs, mem, cond, stack=None): s.r, s.m, s.c, s.stack, s.trap = regs, mem, cond, S0 if stack is None else stack, False
-    def copy(s): return State(s.r.copy(), s.m, s.c, s.stack)
+    def __init__(s, regs, mem, cond, stack=None): s.r, s.m, s.c, s.stack, s.trap, s.touched = regs, mem, cond, S0 if stack is None else stack, False, ()
+    def copy(s): o = State(s.r.copy(), s.m, s.c, s.stack); o.before, o.touched, o.unlike = getattr(s, "before", None), s.touched, getattr(s, "unlike", ()); return o
     def get(s, off, size):
         base = off & ~31; v = s.r[base]; k = (off - base) * 8; return Extract(k + size - 1, k, v)
     def put(s, off, v):
         base = off & ~31; o = s.r[base]; k = (off - base) * 8; n = k + v.size(); parts = ([Extract(255, n, o)] if n < 256 else []) + [v] + ([Extract(k - 1, 0, o)] if k else []); s.r[base] = simplify(Concat(*parts)) if len(parts) > 1 else v
     # The stack is apart from the rest of the memory: no piece of code is given an address in it but by its stack pointer.
     def on_stack(s, at, place=STACK):
+        if IS_LINKED and not z3.is_bv_value(at): return False     # there all memory is one, and `rsp` is any address
         if z3.is_bv_value(at): return at.as_long() >> 20 == place >> 20
         solver = z3.Solver(); solver.set("timeout", 2000); return solver.check(s.c, Extract(63, 20, at) != place >> 20) == z3.unsat
     def load(s, at, size):
         at = simplify(at)
+        if IS_LINKED and (found := FROM_TABLE(at, size)) is not None: return found
         if s.on_stack(at, BASE):     # a table or a constant in the code
             def byte(k):
                 r = V(0, 8)
@@ -346,15 +365,19 @@ class State:
                 return r
             return simplify(join([byte(k) for k in range(size // 8)]))
         m = s.stack if s.on_stack(at) else s.m
+        if IS_LINKED and m is s.m: s.touched += ((at, size // 8),)
         return simplify(join([z3.Select(m, at + k) for k in range(size // 8)]))
     def store(s, at, v):
         at = simplify(at)
+        if IS_LINKED and not s.on_stack(at): s.touched += ((at, v.size() // 8),)
         for k in range(v.size() // 8):
             e = Extract(8 * k + 7, 8 * k, v)
             if s.on_stack(at): s.stack = z3.Store(s.stack, at + k, e)
             else: s.m = z3.Store(s.m, at + k, e)
+def is_stop(arch, code): return code[:2] == b"\x0f\x0b" or code[:1] == b"\xcc" if arch is X else code[:4] == bytes(4) or code[3] == 0xd4 and code[2] & 0xe0 == 0x20
 def size_of(t): return {"Ity_I1": 1, "Ity_I8": 8, "Ity_I16": 16, "Ity_I32": 32, "Ity_I64": 64, "Ity_I128": 128, "Ity_F32": 32, "Ity_F64": 64, "Ity_V128": 128, "Ity_V256": 256}[t]
 RETURN = 0x7fff_0000_0000
+@functools.lru_cache(4096)
 def places(arm):
     """Where `divide`'s code is: all of it but the divisor's register is fixed."""
     def is_it(w):
@@ -377,18 +400,26 @@ def divided(s, code, at):
     s.put(AO[0], Extract(63, 0, both)); s.put(AO[2], Extract(127, 64, both))
     for name in [f"x{r}" for r in range(12, 18)] + ["cc_op", "cc_dep1", "cc_dep2", "cc_ndep"]: s.put(A.registers[name][0], z3.FreshConst(z3.BitVecSort(64), "left"))
 # Where a run ends, and how each way got there.
-IS_WHOLE = True; GIVEN = []
+IS_WHOLE = True; GIVEN = []; ALIGNED = []     # the last: what an atomic operation's address has to be
+# For linked.py: what takes the place of the instructions at an address, if anything does, and whether a jump to a place that
+# isn't known, or an instruction that stops the program, ends the run.
+INSTEAD = FROM_TABLE = None; IS_LINKED = False
 STOP = {RETURN}; WAYS = []
 def run(arch, code, start, steps, at=0):
     global ARCH, CODE; ARCH, CODE = arch, code
     base = BASE; done, todo = [], [(base + at, start, 0)]; solver = z3.Solver(); solver.set("timeout", 3000)
     while todo:
         pc, s, n = todo.pop()
-        if pc in STOP and n: done.append(s); WAYS.append((pc, s)); continue
+        if pc in STOP and n: s.pc = V(pc, 64); done.append(s); WAYS.append((pc, s)); continue
         if n > steps: raise Unknown("a loop that is too long")
+        if INSTEAD:
+            to = INSTEAD(pc, s)
+            if to == "end": done.append(s); continue
+            if to is not None: todo.append((to, s, n + 1)); continue
         if arch is A and IS_WHOLE and pc - base in places(code): divided(s, code, pc - base); todo.append((pc + 84, s, n + 1)); continue
         if arch is A and IS_WHOLE and code[pc - base:].startswith((EXTRACT, DEPOSIT)): todo.append((pc + placed(s, code, pc - base), s, n + 1)); continue
-        block = pyvex.lift(code[pc - base:], pc, arch, opt_level=0, cross_insn_opt=False, max_inst=1); env = block.tyenv; T = {}; WITHIN.clear()
+        block = pyvex.lift(code[pc - base:pc - base + 32], pc, arch, opt_level=0, cross_insn_opt=False, max_inst=1); env = block.tyenv; T = {}; WITHIN.clear()
+        if IS_LINKED and (block.jumpkind in ("Ijk_NoDecode", "Ijk_SigILL", "Ijk_SigTRAP")) and is_stop(arch, code[pc - base:]): s.pc, s.trap = V(0, 64), True; done.append(s); continue
         if block.jumpkind in ("Ijk_NoDecode",) or "SigILL" in block.jumpkind: raise Unknown(f"pyvex has no model of {code[pc - base:][:8].hex()}")
         def ev(e):
             t = type(e).__name__
@@ -426,6 +457,7 @@ def run(arch, code, start, steps, at=0):
                     # x86-64 stops here, and what comes after isn't its concern. ARM64's code may stop only where that did.
                     if "Sig" not in st.jk: raise Unknown(st.jk)
                     # An atomic operation of Rattle's is on an address that is a multiple of its size, so that is given here.
+                    if arch is A and "BUS" in st.jk: ALIGNED.append(z3.Not(c))
                     if arch is A and "BUS" not in st.jk: o = s.copy(); o.c = z3.And(o.c, c); o.trap = True; done.append(o)
                     s.c = z3.And(s.c, z3.Not(c)); continue
                 if z3.is_true(c): todo.append((to, s, n + 1)); break
@@ -449,6 +481,11 @@ def run(arch, code, start, steps, at=0):
         else:
             to = simplify(ev(block.next))
             if block.jumpkind == "Ijk_NoDecode": raise Unknown("no model")
+            if not z3.is_bv_value(to) and IS_LINKED:
+                ways = TABLE(s, to)
+                if ways is None: s.pc = to; done.append(s)
+                else: todo += [(v, o, n + 1) for v, o in ways]
+                continue
             if not z3.is_bv_value(to):
                 # A jump through a table: follow each place that it can lead to.
                 sub = z3.Solver(); sub.set("timeout", 5000); sub.add(s.c); seen = 0
@@ -458,7 +495,7 @@ def run(arch, code, start, steps, at=0):
                 continue
             if to.as_long() == RETURN and RETURN in STOP: done.append(s); WAYS.append((RETURN, s))
             else: todo.append((to.as_long(), s, n + 1))
-            if len(done) + len(todo) > 40: raise Unknown("too many ways")
+            if len(done) + len(todo) > (400 if IS_LINKED else 40): raise Unknown("too many ways")
     return done
 M0 = z3.Array("memory", z3.BitVecSort(64), z3.BitVecSort(8)); R0 = [z3.BitVec(n, 64) for n in NAMES]; X0 = [z3.BitVec(f"xmm{k}", 128) for k in range(16)]
 def begin(arch):
@@ -507,7 +544,9 @@ def second(solver, seconds):
     import bitwuzla
     tm = bitwuzla.TermManager(); options = bitwuzla.Options(); options.set(bitwuzla.Option.TIME_LIMIT_PER, seconds * 1000)
     parser = bitwuzla.Parser(tm, options); text = "\n".join(l for l in solver.to_smt2().splitlines() if not l.startswith("(check-sat") and not l.startswith("(set-info"))
-    text = re.sub(r"\b(bv[us](?:div|rem|mod))_i\b", r"\1", text); parser.parse(text, True, False); return {bitwuzla.Result.SAT: "sat", bitwuzla.Result.UNSAT: "unsat"}.get(parser.bitwuzla().check_sat(), "unknown")
+    text = re.sub(r"\b(bv[us](?:div|rem|mod))_i\b", r"\1", text)
+    if "fp.to_ieee_bv" in text: return "unknown"     # which it doesn't know
+    parser.parse(text, True, False); return {bitwuzla.Result.SAT: "sat", bitwuzla.Result.UNSAT: "unsat"}.get(parser.bitwuzla().check_sat(), "unknown")
 def prove(name, kind, x86, arm, seconds):
     steps = 400 if re.search("pdep|pext", name) else 60
     xs, as_ = run(X, x86, begin(X), steps), run(A, arm, begin(A), steps)

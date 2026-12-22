@@ -15,6 +15,7 @@ rattle_library(
         "//compiler/backend/link",
         "//compiler/backend/object",
         "//compiler/backend/runtime",
+        "//compiler/backend/runtime_macos",
         "//compiler/backend/runtime_windows",
         "//compiler/base",
         "//compiler/limits",

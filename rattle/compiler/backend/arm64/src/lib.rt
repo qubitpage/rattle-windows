@@ -12,7 +12,8 @@
 //! - x86 never lets another thread see two loads or two stores in another order than the program's. ARM64 does. In the
 //!   runtime's code (`is_shared`) there is a barrier after each load and before each store, but for those by `rsp` and
 //!   `rbp`, which are the thread's own. In a program's code only atomic operations may race. All generators load an atomic
-//!   into `rax`; the quick one stores it from `rax`, and the others by `mov [rdi], rsi`. So the barriers are there.
+//!   into `rax`; the quick one stores it from `rax`, and the others by `mov [rdi], rsi`. So the barriers are there. The quick one
+//!   reaches an atomic in the function's own frame by `rsp`, which needs them too if the function gives such an address away.
 //! - A reference to another item is a word in the code with the distance, which the linker fills in.
 //!
 //! No theorem covers this.
@@ -90,6 +91,17 @@ fn word(bytes: &[u8], at: usize) -> i32 {
 /// `is_shared` says that this is the runtime's code for several threads, and `is_optimized` that the code may be the
 /// optimizing generator's, which puts jump tables and constants after it.
 pub fn translate(bytes: &[u8], references: &[Reference], is_shared: bool, is_optimized: bool) -> Result<Translated, String> {
+    translate_with_places(bytes, references, is_shared, is_optimized).map(|it| it.0)
+}
+
+/// The same, and where the code of the instruction at each place is, or `u32::MAX`. The proof about a linked program takes
+/// this as a hint.
+pub fn translate_with_places(
+    bytes: &[u8],
+    references: &[Reference],
+    is_shared: bool,
+    is_optimized: bool,
+) -> Result<(Translated, Vec<u32>), String> {
     // Every instruction's place, first.
     let mut insts: Vec<(usize, Inst)> = Vec::new();
     let mut at = 0;
@@ -233,6 +245,7 @@ pub fn translate(bytes: &[u8], references: &[Reference], is_shared: bool, is_opt
     let known = known(&insts, &leads, &is_target, &is_in_table);
     // Hardly any instruction becomes more than 16 times as long.
     let mut out = Emitter::new(references.len() + system_calls, is_shared, is_optimized, end < 1 << 15);
+    out.is_lent = insts.iter().any(|(_, inst)| lends(inst));
     let mut places = vec![u32::MAX; bytes.len() + 1];
     for k in 0..insts.len() {
         let (at, inst) = insts[k];
@@ -260,7 +273,7 @@ pub fn translate(bytes: &[u8], references: &[Reference], is_shared: bool, is_opt
     if let Some(start) = pool {
         out.constants(&bytes[start..]);
     }
-    out.finish(&places)
+    Ok((out.finish(&places)?, places))
 }
 
 const NOWHERE: u32 = u32::MAX;
@@ -335,6 +348,21 @@ fn needed(insts: &[(usize, Inst)], leads: &[u32]) -> Vec<bool> {
         }
     }
 }
+
+/// Whether this may put an address in the frame anywhere but in `rsp`. How far into the frame does not matter: the frame moves,
+/// and a program may step back from the middle of an object to its start.
+fn lends(inst: &Inst) -> bool {
+    match *inst {
+        Inst::Lea(_, to, a) => (a.base == RSP || a.index == RSP) && to != RSP,
+        Inst::Mov(_, to, Operand::Reg(from)) | Inst::Alu(_, _, to, Operand::Reg(from)) => from == RSP && to != RSP,
+        Inst::Store(_, _, from) | Inst::Push(from) => from == RSP,
+        Inst::Exchange(a, b) => a == RSP || b == RSP,
+        _ => false,
+    }
+}
+
+/// `rsp`.
+const RSP: decode::Reg = 4;
 
 /// What two ways to set the flags have in common, where the program may come either way.
 fn common(a: Flags, b: Flags) -> Flags {

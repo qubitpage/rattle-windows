@@ -1,0 +1,55 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! places IN OUT: translates each function that `linked.py` wrote, and says where the code of each instruction is.
+
+#![dialect(Rust)]
+
+use std::fs;
+
+fn word(b: &[u8], at: &mut usize) -> u32 {
+    let k = *at;
+    *at += 4;
+    b[k] as u32 | (b[k + 1] as u32) << 8 | (b[k + 2] as u32) << 16 | (b[k + 3] as u32) << 24
+}
+
+fn put(out: &mut Vec<u8>, words: &[u32]) {
+    out.extend_from_slice(&(words.len() as u32).to_le_bytes());
+    for it in words {
+        out.extend_from_slice(&it.to_le_bytes());
+    }
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let input = fs::read(&a[1]).unwrap();
+    let mut out: Vec<u8> = Vec::new();
+    let mut at = 0;
+    while at < input.len() {
+        let size = word(&input, &mut at) as usize;
+        let kind = word(&input, &mut at);
+        let count = word(&input, &mut at);
+        let mut references = Vec::new();
+        for _ in 0..count {
+            let it = word(&input, &mut at);
+            references.push(arm64::Reference { offset: it >> 1, is_address: it & 1 == 1 });
+        }
+        let code = &input[at..at + size];
+        at += size;
+        match arm64::translate_with_places(code, &references, kind == 2, kind == 1) {
+            Ok((it, places)) => {
+                put(&mut out, &it.words);
+                put(&mut out, &places);
+                out.extend_from_slice(&(it.bytes.len() as u32).to_le_bytes());
+                out.extend_from_slice(&it.bytes);
+            }
+            Err(why) => {
+                println!("{}", why);
+                put(&mut out, &[]);
+                put(&mut out, &[]);
+                put(&mut out, &[]);
+            }
+        }
+    }
+    fs::write(&a[2], &out).unwrap();
+}

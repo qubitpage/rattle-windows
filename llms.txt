@@ -7,7 +7,7 @@
 - No need to build the compiler: ready kits run on Windows, on x86-64 Linux and in WSL 2.
 - A program needs nothing installed: no runtime, no Linux layer, no DLL of ours.
 - Tested with Anthropic's 466 test programs: 462 give on Windows Server 2022 and 2025 what they give on Linux (the other 4 depend on the system), and all 466 do on 8 Android phones (Android 10 to 17) and on AWS Graviton3.
-- What is proved and what is only tested is stated exactly in docs/proof/README.md. In short: the x86-64 machine code of a program with a verdict is proved, and a checker shows that a Windows .exe has that code; the translation to ARM64 is proved piece by piece (21,980 of 21,980 pieces); the system layers are tested, not proved, so no theorem covers a whole Windows or ARM64 program.
+- What is proved and what is only tested is stated exactly in docs/proof/README.md. In short: the x86-64 machine code of a program with a verdict is proved, and a checker shows that a Windows .exe has that code; for ARM64, Z3 and Bitwuzla prove for a finished file that all its code, runtime and threads included, does what the x86-64 code does; loading is checked against the formats' rules and real processes. What the Windows and macOS layers do in each system call is tested, not proved, and no single theorem covers a whole Windows, ARM64 or macOS program.
 
 ## Use it
 
@@ -29,6 +29,7 @@ A Windows program with a window starts with `#![dialect(Rust)]` and `#![targets(
 
 - [Windows guide](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/windows-kit/GUIDE.md): first program, files, networking, windows, calling any Windows function, C code
 - [Android guide](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/android-kit/GUIDE.md): apps, Google Play, what is missing
+- [Mac guide](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/apple-kit/GUIDE.md): programs and apps for Apple processors, and the state of iOS
 - [README](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/README.md): what runs where, and what the fork changes
 - [Writing Rattle, for AI assistants](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/skills/rattle/SKILL.md): Anthropic's notes on how the language differs from Rust, its contracts and its proofs
 - [The language's guide](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/rattle/docs/GUIDE.md)
@@ -45,14 +46,15 @@ A Windows program with a window starts with `#![dialect(Rust)]` and `#![targets(
 - [What is proved](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/docs/proof/README.md)
 - [Windows tests](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/docs/windows/TESTS.md)
 - [Android and ARM64 tests](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/docs/android/TESTS.md)
+- [macOS tests](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/docs/apple/TESTS.md)
 - [Security review](https://raw.githubusercontent.com/qubitpage/rattle-windows/main/docs/security/REVIEW.md)
 
 ## Questions people ask
 
 - Does Rattle run on Windows? Yes, with this fork: it makes `.exe` files, and the compiler itself runs on Windows too.
 - Can I make Android apps with Rattle? Yes, for Android 10 or later on 64-bit ARM.
-- Does Rattle run on macOS or iOS? Not in 0.3.0. Work on it has begun.
-- Is it Anthropic's? The language, compiler and proofs are. The ports to Windows, Android and ARM64 are Qubitpage's.
+- Does Rattle run on macOS or iOS? On Macs with Apple processors, yes: `--target aarch64-macos` is in the sources and in the kit from 0.4.0; 464 of the 466 test programs do what they do on Linux. For iOS it is written, and has never run. See apple-kit/GUIDE.md.
+- Is it Anthropic's? The language, compiler and proofs are. The ports to Windows, Android, ARM64 and macOS are Qubitpage's.
 
 ## Links
 

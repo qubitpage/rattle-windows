@@ -1,0 +1,52 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! The parts of the runtime that are ARM64 code for macOS and iOS already (see `asm`). The rest is the Linux runtime's, which
+//! `runtime_windows` has without its system calls, and is translated.
+//!
+//! No theorem covers this runtime.
+
+#![targets("x86_64-linux")]
+
+mod blobs;
+mod imports;
+
+pub use imports::IMPORTS;
+use object::{Code, Field, Marker, Relocation, Symbol};
+
+/// The runtime's cell, before the table of the system's functions: its state, and whether it is a library's.
+pub const CELL_BYTES: u64 = 16;
+
+/// Where the word is that `with_table` puts in the code that it makes.
+const WORD: usize = 16;
+
+/// What a system call goes to.
+pub fn system_call() -> Code {
+    with_table(blobs::system_call())
+}
+
+/// The code before the Linux start, which has to follow it.
+pub fn first(is_library: bool) -> Code {
+    with_table(if is_library { blobs::library() } else { blobs::first() })
+}
+
+/// Where a thread ends: `rsi` bytes at `rdi` are its stack, which goes too. `system_call` is the routine above.
+pub fn end_thread(system_call: Symbol) -> Code {
+    let mut bytes = Vec::new();
+    // mov x0, #0x1000; adr x17, word; ldrsw x15, [x17]; add x17, x17, x15; br x17; word
+    for word in [0xd282_0000u32, 0x1000_0091, 0xb980_022f, 0x8b0f_0231, 0xd61f_0220, WORD as u32] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    Code::new(bytes, vec![Relocation::new(4 + WORD as u32, Field::WordLow, system_call)])
+}
+
+/// Puts the end of the thread locals in x17, and goes on to `code`.
+fn with_table(code: Vec<u8>) -> Code {
+    let mut bytes = Vec::with_capacity(code.len() + 20);
+    // adr x17, word; ldrsw x15, [x17]; add x17, x17, x15; b past the word; word
+    for word in [0x1000_0091u32, 0xb980_022f, 0x8b0f_0231, 0x1400_0002, WORD as u32] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes.extend_from_slice(&code);
+    Code::new(bytes, vec![Relocation::new(WORD as u32, Field::WordLow, Symbol::Marker(Marker::LocalsEnd))])
+}

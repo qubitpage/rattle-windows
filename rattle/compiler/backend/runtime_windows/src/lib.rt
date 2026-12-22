@@ -54,30 +54,40 @@ pub fn object(
     Object::new(definitions, imports(main, fills))
 }
 
+/// What starts the process of `arm64_object`: Linux, libc on Linux, or macOS or iOS.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Host {
+    Linux,
+    Libc,
+    Apple,
+}
+
 /// The same code for ARM64 Linux, before its translation. Its system calls go to `system_call`, and a thread ends with
-/// `end_thread`. Both are ARM64 code already. With `is_hosted`, libc starts the process.
+/// `end_thread`. Both are ARM64 code already.
 pub fn arm64_object(
     main: Declaration,
     calls: &Calls,
     fills: &Fills,
     defaults: RuntimeConfig,
     reserve: u32,
-    system_call: Vec<u8>,
-    end_thread: Vec<u8>,
-    is_hosted: bool,
+    system_call: Code,
+    end_thread: Code,
+    host: Host,
 ) -> Object {
     let (stack, tables) = (defaults.stack_size(), table_bytes(defaults.table_space()));
-    let start = if is_hosted {
+    let start = if host == Host::Libc {
         thread::start_hosted(calls.has_clock(), main.symbol(), stack, tables, reserve as i32, fills)
     } else {
-        thread::start(calls.has_clock(), main.symbol(), stack, tables, reserve as i32, fills, false)
+        thread::start(calls.has_clock(), main.symbol(), stack, tables, reserve as i32, fills, host == Host::Apple)
     };
 
     let spawn = thread::spawn(reserve as i32, Some(Symbol::Runtime(ending())));
     let mut definitions = routines(start, spawn, tables, reserve, calls);
-    definitions.push(routine(ending(), "_end_thread", Code::new(end_thread, Vec::new())));
-    definitions.push(routine(Runtime::Panic, "_panic", Code::new(vec![0x0f, 0x0b], Vec::new())));
-    definitions.push(routine(emulated(), "_system_call", Code::new(system_call, Vec::new())));
+    definitions.push(routine(ending(), "_end_thread", end_thread));
+    // On macOS and iOS too, a panic is no crash.
+    let panic = if host == Host::Apple { panic() } else { Code::new(vec![0x0f, 0x0b], Vec::new()) };
+    definitions.push(routine(Runtime::Panic, "_panic", panic));
+    definitions.push(routine(emulated(), "_system_call", system_call));
     Object::new(definitions, imports(main, fills))
 }
 

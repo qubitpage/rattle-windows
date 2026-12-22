@@ -72,6 +72,9 @@ pub fn compile(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
             "if `verdict` wrote this file, its proof covers this executable: these are the bytes that it would have written itself",
         );
     }
+    if let Some(path) = arguments.x86_64_output {
+        disk::write_executable(path, &built.bytes)?;
+    }
     target_steps::link_proved(arguments, built.unlinked, pool)?;
     disk::note(if arguments.is_arm64 {
         "if `verdict` wrote this file, its proof covers the program and the x86-64 code that this was translated from; no theorem covers \

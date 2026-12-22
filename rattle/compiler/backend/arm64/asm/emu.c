@@ -115,7 +115,8 @@ static i64 old_statx(i64 folder, i64 path, i64 flags, u8 *out) {
 #define MOST_EVENTS 64
 static i64 epoll_wait(i64 fd, u8 *out, i64 most, i64 timeout, i64 mask, i64 size) {
     u8 events[16 * MOST_EVENTS] __attribute__((aligned(8)));
-    if ((i32)most <= 0) return -EINVAL;
+    most = (i32)most;                   /* Linux takes the lower half only, and there is room for 64 */
+    if (most <= 0) return -EINVAL;
     i64 n = call6(22, fd, (i64)events, most < MOST_EVENTS ? most : MOST_EVENTS, timeout, mask, size);
     for (i64 i = 0; i < n; i++) {
         wr32(out + 12 * i, rd32(events + 16 * i));

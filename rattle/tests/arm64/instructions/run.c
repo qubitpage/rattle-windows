@@ -14,6 +14,9 @@
 #include <unistd.h>
 
 typedef struct { uint64_t r[16]; uint64_t x[16][2]; } State;    /* by x86's numbers */
+#ifndef PLACE
+#define PLACE 0x5a5a000000      /* macOS keeps that for itself, so there both runs need -DPLACE=0x7a5a000000 */
+#endif
 static uint8_t *buffer;     /* at the same address everywhere */
 static uint8_t area[8192] __attribute__((aligned(64)));
 State state; void *target; void *saved; void *stack_top = area + 8000;
@@ -59,17 +62,26 @@ __asm__(".globl run\nrun:\n push %rbx; push %rbp; push %r12; push %r13; push %r1
   " movdqu %xmm15,368(%rax)\n"
   " vzeroupper\n pop %rax; pop %r15; pop %r14; pop %r13; pop %r12; pop %rbp; pop %rbx; ret\n");
 #else
+#ifdef __APPLE__
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#define ADDRESS(r, name) " adrp " r ",_" name "@PAGE\n add " r "," r ",_" name "@PAGEOFF\n"
+#define RUN "_run"
+#else
+#define ADDRESS(r, name) " adrp " r "," name "\n add " r "," r ",:lo12:" name "\n"
+#define RUN "run"
+#endif
 #define REGS(op) \
-  " " op " x0,[x9]; " op " x1,[x9,8]; " op " x2,[x9,16]; " op " x19,[x9,24]; " op " x29,[x9,40]; " op " x3,[x9,48]; " op " x4,[x9,56]; " op " x5,[x9,64]\n" \
-  " " op " x6,[x9,72]; " op " x7,[x9,80]; " op " x8,[x9,88]; " op " x20,[x9,96]; " op " x21,[x9,104]; " op " x22,[x9,112]; " op " x23,[x9,120]\n" \
-  " " op " q0,[x9,128]; " op " q1,[x9,144]; " op " q2,[x9,160]; " op " q3,[x9,176]\n" \
-  " " op " q4,[x9,192]; " op " q5,[x9,208]; " op " q6,[x9,224]; " op " q7,[x9,240]\n" \
-  " " op " q8,[x9,256]; " op " q9,[x9,272]; " op " q10,[x9,288]; " op " q11,[x9,304]\n" \
-  " " op " q12,[x9,320]; " op " q13,[x9,336]; " op " q14,[x9,352]; " op " q15,[x9,368]\n"
-__asm__(".globl run\nrun:\n stp x29,x30,[sp,-160]!; stp d8,d9,[sp,96]; stp d10,d11,[sp,112]; stp d12,d13,[sp,128]; stp d14,d15,[sp,144]; stp x19,x20,[sp,16]; stp x21,x22,[sp,32]; stp x23,x24,[sp,48]; stp x25,x26,[sp,64]; stp x27,x28,[sp,80]\n"
-  " adrp x9,stack_top; ldr x28,[x9,:lo12:stack_top]; adr x10,1f; str x10,[x28,-8]!\n adrp x9,target; ldr x16,[x9,:lo12:target]\n adrp x9,state; add x9,x9,:lo12:state\n" REGS("ldr")
-  " br x16\n1: adrp x9,state; add x9,x9,:lo12:state\n" REGS("str")
-  " ldp x19,x20,[sp,16]; ldp x21,x22,[sp,32]; ldp x23,x24,[sp,48]; ldp x25,x26,[sp,64]; ldp x27,x28,[sp,80]; ldp d8,d9,[sp,96]; ldp d10,d11,[sp,112]; ldp d12,d13,[sp,128]; ldp d14,d15,[sp,144]; ldp x29,x30,[sp],160; ret\n");
+  " " op " x0,[x9]\n " op " x1,[x9,8]\n " op " x2,[x9,16]\n " op " x19,[x9,24]\n " op " x29,[x9,40]\n " op " x3,[x9,48]\n " op " x4,[x9,56]\n " op " x5,[x9,64]\n" \
+  " " op " x6,[x9,72]\n " op " x7,[x9,80]\n " op " x8,[x9,88]\n " op " x20,[x9,96]\n " op " x21,[x9,104]\n " op " x22,[x9,112]\n " op " x23,[x9,120]\n" \
+  " " op " q0,[x9,128]\n " op " q1,[x9,144]\n " op " q2,[x9,160]\n " op " q3,[x9,176]\n" \
+  " " op " q4,[x9,192]\n " op " q5,[x9,208]\n " op " q6,[x9,224]\n " op " q7,[x9,240]\n" \
+  " " op " q8,[x9,256]\n " op " q9,[x9,272]\n " op " q10,[x9,288]\n " op " q11,[x9,304]\n" \
+  " " op " q12,[x9,320]\n " op " q13,[x9,336]\n " op " q14,[x9,352]\n " op " q15,[x9,368]\n"
+__asm__(".globl " RUN "\n" RUN ":\n stp x29,x30,[sp,-160]!\n stp d8,d9,[sp,96]\n stp d10,d11,[sp,112]\n stp d12,d13,[sp,128]\n stp d14,d15,[sp,144]\n stp x19,x20,[sp,16]\n stp x21,x22,[sp,32]\n stp x23,x24,[sp,48]\n stp x25,x26,[sp,64]\n stp x27,x28,[sp,80]\n"
+  " " ADDRESS("x9", "stack_top") " ldr x28,[x9]\n adr x10,1f\n str x10,[x28,-8]!\n " ADDRESS("x9", "target") " ldr x16,[x9]\n" ADDRESS("x9", "state") "" REGS("ldr")
+  " br x16\n1: " ADDRESS("x9", "state") "" REGS("str")
+  " ldp x19,x20,[sp,16]\n ldp x21,x22,[sp,32]\n ldp x23,x24,[sp,48]\n ldp x25,x26,[sp,64]\n ldp x27,x28,[sp,80]\n ldp d8,d9,[sp,96]\n ldp d10,d11,[sp,112]\n ldp d12,d13,[sp,128]\n ldp d14,d15,[sp,144]\n ldp x29,x30,[sp],160\n ret\n");
 #endif
 
 static uint64_t seed;
@@ -132,8 +144,14 @@ int main(int n, char **a) {
         end = (end + size + 63) & ~63u;
     }
     if (ftruncate(file, end + 64)) return 5;
-    uint8_t *page = mmap(0, end + 64, PROT_READ | PROT_EXEC, MAP_PRIVATE, file, 0); unlink(path); fseek(f, 4, SEEK_SET);
-    buffer = mmap((void *)0x5a5a000000, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+#ifdef __APPLE__   /* macOS runs no code from a file that isn't signed, but lets a program make its own */
+    uint8_t *page = mmap(0, end + 64, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+    if (page != MAP_FAILED) { uint8_t *all = malloc(end + 64); if (!all || pread(file, all, end + 64, 0) != (ssize_t)end + 64) return 5; pthread_jit_write_protect_np(0); memcpy(page, all, end + 64); pthread_jit_write_protect_np(1); sys_icache_invalidate(page, end + 64); }
+#else
+    uint8_t *page = mmap(0, end + 64, PROT_READ | PROT_EXEC, MAP_PRIVATE, file, 0);
+#endif
+    unlink(path); fseek(f, 4, SEEK_SET);
+    buffer = mmap((void *)PLACE, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     if (page == MAP_FAILED || buffer == MAP_FAILED) { perror("mmap"); return 2; }
     for (uint32_t c = 0; c < count; c++) {
         if (fread(&size, 4, 1, f) != 1 || fseek(f, size, SEEK_CUR)) return 3;

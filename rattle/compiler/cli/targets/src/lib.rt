@@ -10,7 +10,7 @@ mod dlls;
 
 use other_adapters::other::Convention;
 use base::ItemId;
-use cli::arguments::Arguments;
+use cli::arguments::{AppleSystem, Arguments};
 use cli::steps::{boundary_of, check_versions, image_error, link_error, open_objects, pruned, read_objects};
 use cli::stored::{self, Input};
 use cli::{disk, messages};
@@ -19,7 +19,7 @@ use driver::TargetOs;
 use hosted::Image;
 use mir::PackedDeclaration;
 use object::{Object, Rope};
-use other_targets::Start;
+use other_targets::{Apple, Platform, Start};
 use pool::Pool;
 
 /// The arguments, where `@FILE` stands for the lines of a file. Windows takes no command line of over 32,767 characters.
@@ -68,6 +68,9 @@ pub fn link_inputs(
         let boundary = boundary_of(arguments, &objects)?;
         return disk::write(path, &hosted::imports(&boundary, arguments.is_arm64));
     }
+    if arguments.apple.is_some() && arguments.image.is_some() {
+        return Err(String::from("error: `--image` is for Linux and Android only"));
+    }
     if let Some(path) = arguments.image {
         return link_hosted(arguments, path, stored::load_whole(inputs, pool)?, declared, pool);
     }
@@ -80,7 +83,7 @@ pub fn link_inputs(
     let needed = stored::load_reached(&inputs, main, pool)?;
     parallel::leave(pool, inputs);
 
-    if !arguments.is_arm64 && arguments.target_os != TargetOs::Windows {
+    if arguments.apple.is_none() && !arguments.is_arm64 && arguments.target_os != TargetOs::Windows {
         let program = codegen::link_program(needed, arguments.crate_name, arguments.limits, arguments.runtime(), pool)
             .map_err(|error| link_error(arguments, &error))?;
         return write(arguments, program, pool);
@@ -104,19 +107,41 @@ pub fn link_proved(arguments: &Arguments<'_>, unlinked: Unlinked, pool: &Pool) -
 
 fn link_started(arguments: &Arguments<'_>, needed: Vec<Object>, start: Start, pool: &Pool) -> Result<(), String> {
     let (limits, config) = (arguments.limits, arguments.runtime());
-    let linked = if arguments.is_arm64 {
-        other_targets::link_arm64_program(needed, start, limits, config, pool)
+    let linked = if let Some(system) = arguments.apple {
+        let (kind, name) = apple_kind(arguments, system);
+        other_targets::link_apple_program(needed, start, kind, name, limits, config, pool)
+    } else if arguments.is_arm64 {
+        let both = other_targets::link_arm64_program(needed, start, limits, config, arguments.x86_64_output.is_some(), pool);
+        if let (Ok((_, Some(untranslated))), Some(path)) = (&both, arguments.x86_64_output) {
+            disk::write_executable(&format!("{path}.whole"), untranslated)?;
+        }
+        both.map(|it| it.0)
     } else {
         other_targets::link_windows_program(needed, start, &[], None, limits, config, pool)
     };
     write(arguments, linked.map_err(|error| problem(arguments, &error))?, pool)
 }
 
+/// What to make for one of Apple's systems, and the file's name, which a library has in it.
+fn apple_kind<'a>(arguments: &Arguments<'a>, system: AppleSystem) -> (Apple, &'a str) {
+    let output: &'a str = arguments.output;
+    let name = match output.rfind('/') {
+        Some(at) => &output[at + 1..],
+        None => output,
+    };
+    let (platform, is_library) = match system {
+        AppleSystem::MacOs => (Platform::MacOs, name.ends_with(".dylib")),
+        AppleSystem::Ios => (Platform::Ios, true),
+        AppleSystem::IosSimulator => (Platform::IosSimulator, true),
+    };
+    (Apple { platform, is_library }, name)
+}
+
 fn problem(arguments: &Arguments<'_>, error: &other_targets::Error) -> String {
     match error {
         other_targets::Error::Build(error) => link_error(arguments, error),
         other_targets::Error::Untranslated(name, why) => format!(
-            "error: the code of `{}` has no ARM64 translation yet ({why}); `--target aarch64-linux` takes no crate that was built with `-O3`",
+            "error: the code of `{}` has no ARM64 translation yet ({why}); `--target aarch64-...` takes no crate that was built with `-O3`",
             name.as_str(),
         ),
     }

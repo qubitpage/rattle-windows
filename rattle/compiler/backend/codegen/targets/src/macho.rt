@@ -1,0 +1,460 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes ARM64 programs for macOS, and libraries for macOS and iOS (Mach-O), with the same layout as the ELF ones.
+//!
+//! | Segment      | Rights        | Holds                                                               |
+//! |--------------|---------------|---------------------------------------------------------------------|
+//! | `__TEXT`     | Read, execute | A page of headers, the runtime's list of pointers, constants, code  |
+//! | `__DATA`     | Read, write   | Statics, then zeros for the tables and the thread locals            |
+//! | `__SYSTEM`   | Read, write   | The runtime's cell, and the table of the system's functions         |
+//! | `__LINKEDIT` | Read          | What dyld reads, the symbols and the signature                      |
+//!
+//! A segment starts at a multiple of 16 KiB, which is the size of a page there. macOS runs only signed code on ARM64, so the
+//! file has an ad-hoc signature, as Apple's linker makes: hashes of its pages, and nobody's name.
+
+use base::Name;
+use crate::elf_arm64::{SEGMENT_ALIGN, settled};
+use crate::sha256::sha256;
+use link::layout::Layout;
+use link::parts::Parts;
+use link::section::{PAGE_BYTES, Section};
+use link::{Error, contents, elf};
+use object::{Contents, Object, Rope, Runtime, Symbol};
+use pool::Pool;
+use runtime_macos::{CELL_BYTES, IMPORTS};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Platform {
+    MacOs,
+    Ios,
+    IosSimulator,
+}
+
+/// What to make. A library has the program in its `rattle_main`.
+#[derive(Clone, Copy)]
+pub struct Apple {
+    pub platform: Platform,
+    pub is_library: bool,
+}
+
+const LC_SYMTAB: u32 = 0x2;
+const LC_DYSYMTAB: u32 = 0xb;
+const LC_LOAD_DYLIB: u32 = 0xc;
+const LC_ID_DYLIB: u32 = 0xd;
+const LC_LOAD_DYLINKER: u32 = 0xe;
+const LC_SEGMENT_64: u32 = 0x19;
+const LC_UUID: u32 = 0x1b;
+const LC_CODE_SIGNATURE: u32 = 0x1d;
+const LC_ENCRYPTION_INFO_64: u32 = 0x2c;
+const LC_BUILD_VERSION: u32 = 0x32;
+const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022;
+const LC_MAIN: u32 = 0x8000_0028;
+
+const READ: u32 = 1;
+const WRITE: u32 = 2;
+const EXECUTE: u32 = 4;
+
+/// Where macOS puts a program before it slides it. Nothing is mapped below.
+const PROGRAM_BASE: u64 = 1 << 32;
+
+const HEADER_BYTES: usize = 32;
+
+/// The signature's pages.
+const HASHED_BYTES: usize = 4096;
+
+#[derive(Drop)]
+struct Commands {
+    bytes: Vec<u8>,
+    count: u32,
+}
+
+impl Commands {
+    /// Adds a command, whose size is a multiple of 8.
+    fn add(&mut self, command: u32, body: &[u8]) {
+        let size = (body.len() + 8 + 7) & !7;
+        put(&mut self.bytes, &[command, size as u32]);
+        self.bytes.extend_from_slice(body);
+        self.bytes.resize(self.bytes.len() + size - 8 - body.len(), 0);
+        self.count += 1;
+    }
+
+    fn segment(&mut self, name: &str, address: u64, size: u64, offset: u64, file_size: u64, rights: u32, sections: &[Part]) {
+        let mut body = name16(name);
+        for it in [address, size, offset, file_size] {
+            body.extend_from_slice(&it.to_le_bytes());
+        }
+        put(&mut body, &[rights, rights, sections.len() as u32, 0]);
+        for it in sections {
+            body.extend_from_slice(&name16(it.name));
+            body.extend_from_slice(&name16(name));
+            body.extend_from_slice(&it.address.to_le_bytes());
+            body.extend_from_slice(&it.size.to_le_bytes());
+            put(&mut body, &[it.offset as u32, it.align, 0, 0, it.flags, 0, 0, 0]);
+        }
+        self.add(LC_SEGMENT_64, &body);
+    }
+
+    fn dylib(&mut self, command: u32, path: &str, version: u32) {
+        let mut body = Vec::new();
+        put(&mut body, &[24, 2, version, 0x1_0000]);
+        body.extend_from_slice(path.as_bytes());
+        body.push(0);
+        self.add(command, &body);
+    }
+}
+
+#[derive(Drop)]
+struct Part {
+    name: &'static str,
+    address: u64,
+    size: u64,
+    offset: u64,
+    /// The logarithm.
+    align: u32,
+    flags: u32,
+}
+
+fn put(out: &mut Vec<u8>, words: &[u32]) {
+    for word in words {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+}
+
+fn name16(name: &str) -> Vec<u8> {
+    let mut out = name.as_bytes().to_vec();
+    out.resize(16, 0);
+    out
+}
+
+fn uleb(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let low = (value & 0x7f) as u8;
+        value >>= 7;
+        out.push(if value == 0 { low } else { low | 0x80 });
+        if value == 0 {
+            return;
+        }
+    }
+}
+
+fn up(value: u64) -> u64 {
+    (value + SEGMENT_ALIGN - 1) / SEGMENT_ALIGN * SEGMENT_ALIGN
+}
+
+/// Makes a program, or a library whose name is `name`. The code is ARM64 already.
+pub fn link_apple(objects: &mut Vec<Object>, kind: Apple, name: &str, pool: &Pool) -> Result<Rope, Error> {
+    let settled = settled(objects, pool)?;
+    let objects = settled.as_slice();
+    let layout = Layout::new_in(objects, pool)?;
+    if !layout.defines(Symbol::Runtime(Runtime::Start)) {
+        return Err(Error::NoStart);
+    }
+    let Parts { pointers, rodata, text, variables } = Parts::new(objects, &layout, pool)?;
+    let sizes = layout.sizes();
+    let body = elf::join_sections(
+        sizes,
+        contents::joined(pointers),
+        contents::joined(rodata),
+        contents::joined(text),
+        contents::joined(variables),
+    );
+
+    let base = if kind.is_library { 0 } else { PROGRAM_BASE };
+    let (constants_at, text_at) = (sizes.start(Section::Pointers), sizes.start(Section::Text));
+    let (data_at, zeros_at) = (sizes.start(Section::Data), sizes.start(Section::Bss));
+    let system_at = up(sizes.locals_end());
+    let data_size = up(zeros_at - data_at);
+    let system_file = data_at + data_size;
+    let table = system_table(kind.is_library);
+    let edit_at = system_at + table.len() as u64;
+    let edit_file = system_file + table.len() as u64;
+    let entry = layout.address(Symbol::Runtime(Runtime::Start));
+
+    // What dyld reads.
+    let mut edit = bindings(if kind.is_library { 2 } else { 3 });
+    let bindings_size = edit.len();
+    let exports = if kind.is_library { exports(entry) } else { Vec::new() };
+    edit.extend_from_slice(&exports);
+    edit.resize((edit.len() + 7) & !7, 0);
+    let symbols_at = edit.len();
+    let symbols = Symbols::new(objects, &layout, base, text_at, data_at, zeros_at, kind.is_library, entry);
+    edit.extend_from_slice(&symbols.entries);
+    let names_at = edit.len();
+    edit.extend_from_slice(&symbols.names);
+    edit.resize((edit.len() + 15) & !15, 0);
+    let signed = edit_file as usize + edit.len();
+    let identifier = if kind.is_library { name } else { "rattle" };
+    let signature_size = signature_size(signed, identifier);
+    let edit_size = (edit.len() + signature_size) as u64;
+
+    let mut commands = Commands { bytes: Vec::new(), count: 0 };
+    if !kind.is_library {
+        commands.segment("__PAGEZERO", 0, PROGRAM_BASE, 0, 0, 0, &[]);
+    }
+    commands.segment("__TEXT", base, data_at, 0, data_at, READ | EXECUTE, &[
+        Part { name: "__const", address: base + constants_at, size: text_at - constants_at, offset: constants_at, align: 12, flags: 0 },
+        Part { name: "__text", address: base + text_at, size: data_at - text_at, offset: text_at, align: 12, flags: 0x8000_0400 },
+    ]);
+    commands.segment("__DATA", base + data_at, system_at - data_at, data_at, data_size, READ | WRITE, &[
+        Part { name: "__data", address: base + data_at, size: zeros_at - data_at, offset: data_at, align: 12, flags: 0 },
+        Part { name: "__bss", address: base + zeros_at, size: system_at - zeros_at, offset: 0, align: 12, flags: 1 },
+    ]);
+    commands.segment("__SYSTEM", base + system_at, table.len() as u64, system_file, table.len() as u64, READ | WRITE, &[
+        Part { name: "__table", address: base + system_at, size: table.len() as u64, offset: system_file, align: 12, flags: 0 },
+    ]);
+    commands.segment("__LINKEDIT", base + edit_at, up(edit_size), edit_file, edit_size, READ, &[]);
+    if kind.is_library {
+        let path = match kind.platform {
+            Platform::MacOs => format!("@rpath/{name}"),
+            _ => format!("@rpath/{name}.framework/{name}"),
+        };
+        commands.dylib(LC_ID_DYLIB, &path, 0x1_0000);
+    }
+
+    let edit_file = edit_file as u32;
+    let mut info = Vec::new();
+    let exports_at = if kind.is_library { edit_file + bindings_size as u32 } else { 0 };
+    put(&mut info, &[0, 0, edit_file, bindings_size as u32, 0, 0, 0, 0, exports_at, exports.len() as u32]);
+    commands.add(LC_DYLD_INFO_ONLY, &info);
+    let mut table_of_symbols = Vec::new();
+    put(&mut table_of_symbols, &[
+        edit_file + symbols_at as u32,
+        symbols.locals + symbols.exported + IMPORTS.len() as u32,
+        edit_file + names_at as u32,
+        symbols.names.len() as u32,
+    ]);
+    commands.add(LC_SYMTAB, &table_of_symbols);
+    let mut kinds = Vec::new();
+    let first_import = symbols.locals + symbols.exported;
+    put(&mut kinds, &[0, symbols.locals, symbols.locals, symbols.exported, first_import, IMPORTS.len() as u32]);
+    kinds.resize(72, 0);
+    commands.add(LC_DYSYMTAB, &kinds);
+    if !kind.is_library {
+        let mut loader = Vec::new();
+        put(&mut loader, &[12]);
+        loader.extend_from_slice(b"/usr/lib/dyld\0");
+        commands.add(LC_LOAD_DYLINKER, &loader);
+    }
+    let uuid_at = HEADER_BYTES + commands.bytes.len() + 8;
+    commands.add(LC_UUID, &[0; 16]);
+    // The oldest system that it is for, and the kit that it could have been built with.
+    let (platform, oldest, kit) = match kind.platform {
+        Platform::MacOs => (1, 0x0b_0000, 0x0f_0000),
+        Platform::Ios => (2, 0x0e_0000, 0x12_0000),
+        Platform::IosSimulator => (7, 0x0e_0000, 0x12_0000),
+    };
+    let mut version = Vec::new();
+    put(&mut version, &[platform, oldest, kit, 0]);
+    commands.add(LC_BUILD_VERSION, &version);
+    if !kind.is_library {
+        let mut start = entry.to_le_bytes().to_vec();
+        start.extend_from_slice(&[0; 8]);
+        commands.add(LC_MAIN, &start);
+    }
+    if kind.platform == Platform::Ios {
+        // The App Store encrypts what this names, which leaves out the first page.
+        let mut range = Vec::new();
+        put(&mut range, &[SEGMENT_ALIGN as u32, (data_at - SEGMENT_ALIGN) as u32, 0, 0]);
+        commands.add(LC_ENCRYPTION_INFO_64, &range);
+    }
+    commands.dylib(LC_LOAD_DYLIB, "/usr/lib/libSystem.B.dylib", 0x0527_0000);
+    let mut place = Vec::new();
+    put(&mut place, &[signed as u32, signature_size as u32]);
+    commands.add(LC_CODE_SIGNATURE, &place);
+
+    let mut file: Vec<u8> = Vec::with_capacity(signed + signature_size);
+    let flags = if kind.is_library { 0x10_0085 } else { 0x20_0085 };
+    put(&mut file, &[
+        0xfeed_facf,
+        0x0100_000c,
+        0,
+        if kind.is_library { 6 } else { 2 },
+        commands.count,
+        commands.bytes.len() as u32,
+        flags,
+        0,
+    ]);
+    file.extend_from_slice(&commands.bytes);
+    if file.len() > PAGE_BYTES as usize {
+        return Err(Error::TooLarge);
+    }
+    file.resize(PAGE_BYTES as usize, 0);
+    for run in body.runs() {
+        let (bytes, zeros) = run.parts();
+        file.extend_from_slice(bytes);
+        file.resize(file.len() + zeros as usize, 0);
+    }
+    file.resize(system_file as usize, 0);
+    file.extend_from_slice(&table);
+    file.extend_from_slice(&edit);
+
+    // The same program always gets the same identity.
+    let mut hashes = page_hashes(&file);
+    let identity = sha256(&hashes);
+    file[uuid_at..uuid_at + 16].copy_from_slice(&identity[..16]);
+    file[uuid_at + 6] = file[uuid_at + 6] & 0x0f | 0x40;
+    file[uuid_at + 8] = file[uuid_at + 8] & 0x3f | 0x80;
+    hashes[..32].copy_from_slice(&sha256(&file[..HASHED_BYTES]));
+    sign(&mut file, identifier, data_at, kind.is_library, &hashes);
+
+    let mut out = Rope::new();
+    out.push(file);
+    Ok(out)
+}
+
+/// The runtime's cell, and room for the addresses that dyld finds.
+fn system_table(is_library: bool) -> Vec<u8> {
+    let mut table = vec![0; up(CELL_BYTES + 8 * IMPORTS.len() as u64) as usize];
+    table[8] = is_library as u8;
+    table
+}
+
+/// Tells dyld to put the address of each import in the table, which is in this segment.
+fn bindings(segment: u8) -> Vec<u8> {
+    let mut out = vec![0x11, 0x51, 0x70 | segment]; // from the first library, as pointers, starting there
+    uleb(&mut out, CELL_BYTES);
+    for (name, is_optional) in IMPORTS {
+        out.push(0x40 | *is_optional as u8);
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.push(0x90);
+    }
+    out.push(0);
+    out
+}
+
+/// The trie of the one name that a library gives.
+fn exports(entry: u64) -> Vec<u8> {
+    let name = b"_rattle_main";
+    let mut address = Vec::new();
+    uleb(&mut address, entry);
+    let mut out = vec![0, 1];
+    out.extend_from_slice(name);
+    out.push(0);
+    out.push(out.len() as u8 + 1);
+    out.push(address.len() as u8 + 1);
+    out.push(0);
+    out.extend_from_slice(&address);
+    out.push(0);
+    out
+}
+
+#[derive(Drop)]
+struct Symbols {
+    entries: Vec<u8>,
+    names: Vec<u8>,
+    locals: u32,
+    exported: u32,
+}
+
+impl Symbols {
+    /// The items' names, for debuggers and reports of crashes, then what a library gives, and the imports.
+    fn new(
+        objects: &[Object],
+        layout: &Layout<'_>,
+        base: u64,
+        text_at: u64,
+        data_at: u64,
+        zeros_at: u64,
+        is_library: bool,
+        entry: u64,
+    ) -> Symbols {
+        let mut all = Symbols { entries: Vec::new(), names: vec![b' ', 0], locals: 0, exported: 0 };
+        let definitions = objects.iter().flat_map(|it| it.batches()).flat_map(|it| it.definitions());
+        for definition in definitions {
+            if layout.find(definition.symbol()).is_none() || !elf::symbols::is_listed(definition) || !is_shown(definition.declaration().name()) {
+                continue;
+            }
+            if let Contents::ThreadLocal(..) = definition.contents() {
+                continue;
+            }
+            let address = layout.address(definition.symbol());
+            let section = if address < text_at {
+                1
+            } else if address < data_at {
+                2
+            } else if address < zeros_at {
+                3
+            } else {
+                4
+            };
+            let name = all.names.len() as u32;
+            elf::symbols::write_name(&mut all.names, definition);
+            all.add(name, 0x0e, section, 0, base + address);
+            all.locals += 1;
+        }
+        if is_library {
+            let name = all.name("_rattle_main");
+            all.add(name, 0x0f, 2, 0, base + entry);
+            all.exported = 1;
+        }
+        for (import, is_optional) in IMPORTS {
+            let name = all.name(import);
+            all.add(name, 1, 0, 0x100 | if *is_optional { 0x40 } else { 0 }, 0);
+        }
+        all
+    }
+
+    fn name(&mut self, name: &str) -> u32 {
+        let at = self.names.len() as u32;
+        self.names.extend_from_slice(name.as_bytes());
+        self.names.push(0);
+        at
+    }
+
+    fn add(&mut self, name: u32, kind: u8, section: u8, description: u16, value: u64) {
+        put(&mut self.entries, &[name]);
+        self.entries.push(kind);
+        self.entries.push(section);
+        self.entries.extend_from_slice(&description.to_le_bytes());
+        self.entries.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn is_shown(name: &Name) -> bool {
+    name.as_str() != "_arm64_padding"
+}
+
+const DIRECTORY_BYTES: usize = 88;
+
+fn directory_size(signed: usize, identifier: &str) -> usize {
+    DIRECTORY_BYTES + identifier.len() + 1 + (signed + HASHED_BYTES - 1) / HASHED_BYTES * 32
+}
+
+fn signature_size(signed: usize, identifier: &str) -> usize {
+    (20 + directory_size(signed, identifier) + 15) & !15
+}
+
+fn page_hashes(file: &[u8]) -> Vec<u8> {
+    let mut hashes = Vec::with_capacity(file.len() / HASHED_BYTES * 32 + 32);
+    let mut at = 0;
+    while at < file.len() {
+        let end = (at + HASHED_BYTES).min(file.len());
+        hashes.extend_from_slice(&sha256(&file[at..end]));
+        at = end;
+    }
+    hashes
+}
+
+/// Adds the signature, whose numbers have their high byte first.
+fn sign(file: &mut Vec<u8>, identifier: &str, text_size: u64, is_library: bool, hashes: &[u8]) {
+    let signed = file.len();
+    let size = directory_size(signed, identifier);
+    let end = signed + signature_size(signed, identifier);
+    let mut words = |list: &[u32]| {
+        for word in list {
+            file.extend_from_slice(&word.to_be_bytes());
+        }
+    };
+    words(&[0xfade_0cc0, 20 + size as u32, 1, 0, 20]);
+    // Ad hoc, by a linker. Then where the hashes and the name are, no special hashes, and how many there are.
+    let names = DIRECTORY_BYTES as u32;
+    words(&[0xfade_0c02, size as u32, 0x2_0400, 0x2_0002, names + identifier.len() as u32 + 1, names, 0]);
+    words(&[(hashes.len() / 32) as u32, signed as u32, 0x2002_000c, 0, 0, 0, 0, 0, 0]);
+    words(&[0, 0, (text_size >> 32) as u32, text_size as u32, 0, !is_library as u32]);
+    file.extend_from_slice(identifier.as_bytes());
+    file.push(0);
+    file.extend_from_slice(hashes);
+    file.resize(end, 0);
+}

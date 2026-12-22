@@ -17,8 +17,8 @@ use pool::Pool;
 
 pub const SEGMENT_ALIGN: u64 = 16384;
 
-/// Makes an ARM64 executable that starts at `Runtime::Start`. It has no stubs, so it is at most 2 GiB.
-pub fn link_arm64(objects: &mut Vec<Object>, pool: &Pool) -> Result<Rope, Error> {
+/// The same objects with segments that start at multiples of `SEGMENT_ALIGN`, and with the shorter references.
+pub fn settled(objects: &mut Vec<Object>, pool: &Pool) -> Result<Vec<Object>, Error> {
     let (text, variables) = {
         let layout = Layout::new_in(objects.as_slice(), pool)?;
         (layout.sizes().start(Section::Text), layout.sizes().start(Section::Data))
@@ -27,13 +27,16 @@ pub fn link_arm64(objects: &mut Vec<Object>, pool: &Pool) -> Result<Rope, Error>
     objects.push(padding(before_text, missing(variables + before_text)));
 
     let objects = objects.as_slice();
-    let shortened = {
-        let layout = Layout::new_in(objects, pool)?;
-        if !reach::is_small(&layout) {
-            return Err(Error::TooLarge);
-        }
-        shorten(objects, &layout)
-    };
+    let layout = Layout::new_in(objects, pool)?;
+    if !reach::is_small(&layout) {
+        return Err(Error::TooLarge);
+    }
+    Ok(shorten(objects, &layout))
+}
+
+/// Makes an ARM64 executable that starts at `Runtime::Start`. It has no stubs, so it is at most 2 GiB.
+pub fn link_arm64(objects: &mut Vec<Object>, pool: &Pool) -> Result<Rope, Error> {
+    let shortened = settled(objects, pool)?;
     // No size has changed, so every item is where it was.
     let objects = shortened.as_slice();
     let layout = Layout::new_in(objects, pool)?;
