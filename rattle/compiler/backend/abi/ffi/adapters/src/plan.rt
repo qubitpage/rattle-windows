@@ -78,7 +78,7 @@ impl Plan {
 /// The parameters and the result. Only a slice's elements can depend on a generic argument, and they
 /// don't matter, so any arguments will do.
 #[partial]
-fn values(types: &mut Types<'_>, crossing: &Crossing) -> Option<(Vec<Value>, Value)> {
+pub fn values(types: &mut Types<'_>, crossing: &Crossing) -> Option<(Vec<Value>, Value)> {
     let header = crossing.header().get();
     let generic_args = vec![Concrete::scalar(Ty::Unit); header.generics.parameter_count as usize];
     let environment = instantiate(types, &header.generics, &generic_args)?;
@@ -102,7 +102,7 @@ fn values(types: &mut Types<'_>, crossing: &Crossing) -> Option<(Vec<Value>, Val
 }
 
 #[partial]
-fn instantiate(
+pub fn instantiate(
     types: &mut Types<'_>,
     generics: &Generics<'_>,
     arguments: &[Concrete],

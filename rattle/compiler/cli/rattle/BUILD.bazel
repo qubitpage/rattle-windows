@@ -39,6 +39,7 @@ rattle_binary(
         "//compiler/base",
         "//compiler/cli",
         "//compiler/cli/sparse:sparse_file",
+        "//compiler/cli/targets:target_steps",
         "//compiler/driver",
         "//compiler/driver/files",
         "//compiler/elaborate",
@@ -69,5 +70,5 @@ verdict_test(
 all_sources(
     name = "sources",
     crate = "rattle.crate",
-    leaving_out = ["//compiler/cli"],
+    leaving_out = ["//compiler/cli", "//compiler/cli/targets:target_steps"],
 )

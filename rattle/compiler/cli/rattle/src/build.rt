@@ -21,7 +21,7 @@ mod whole;
 
 use crate::{bodies, config};
 use driver::TargetOs;
-use backend::Generator;
+use backend::{Config, Generator, Scope};
 use base::ItemId;
 use cli::arguments::Arguments;
 use cli::exports::Export;
@@ -30,6 +30,7 @@ use crates::Crate;
 use jobs::Compiled;
 use limits::CRATES_PER_OPENING_THREAD;
 use link_versions::Versions;
+use mir::PackedDeclaration;
 use mir_library::Bodies;
 use object::Object;
 use objects::{Afterward, Policy, Shelved};
@@ -88,15 +89,30 @@ fn build_listed<'a>(
 
     match config::of(arguments).generator() {
         Generator::Baseline => link(arguments, joined(&build.own), build, pool)?,
+        // With foreign code, what it can reach has to be there too. What is built already has all of its code.
+        Generator::Quick(_) if is_unproved_only(arguments) && has_foreign(arguments) && build.objects.is_empty() => {
+            let crates = std::mem::replace(&mut build.bodies, Vec::new());
+            for it in &crates {
+                add_declared(arguments, it, &mut build.declared);
+            }
+            let own = bodies::whole_object(arguments, crates, config::of(arguments), pool)?;
+            link(arguments, own, build, pool)?;
+        }
         Generator::Quick(policy) => {
             let own = specialize(arguments, &build, policy, pool)?;
             link(arguments, own, build, pool)?;
         }
-        Generator::Optimizing if arguments.is_arm64 => {
-            return Err(String::from("error: `-O3` doesn't support `--target aarch64-linux` yet"));
-        }
-        Generator::Optimizing if arguments.target_os == TargetOs::Windows => {
-            return Err(String::from("error: `-O3` doesn't support `--target x86_64-windows` yet"));
+        Generator::Optimizing if is_unproved_only(arguments) => {
+            pool.grow(most_threads, started);
+            pool.set_brief(false);
+            // Those of the crates that are already built are in this one too.
+            let crates = std::mem::replace(&mut build.bodies, Vec::new());
+            for it in &crates {
+                add_declared(arguments, it, &mut build.declared);
+            }
+            let own = bodies::whole_object(arguments, crates, Config::o3(Scope::WholeProgram), pool)?;
+            build.objects = Vec::new();
+            link(arguments, own, build, pool)?;
         }
         Generator::Optimizing => {
             // This compiles the built crates too, so the size of the source doesn't tell its work.
@@ -142,11 +158,40 @@ fn link(
 
     let mut objects = std::mem::replace(&mut build.objects, Vec::new());
     objects.push(stored::Input::Loaded(own));
+    let mut declared = std::mem::replace(&mut build.declared, Vec::new());
+    for it in &build.bodies {
+        add_declared(arguments, it, &mut declared);
+    }
 
     parallel::leave(pool, std::mem::replace(&mut build.bodies, Vec::new()));
     parallel::leave(pool, std::mem::replace(&mut build.exports, Vec::new()));
     parallel::leave(pool, vec![build]);
-    steps::link_inputs(arguments, objects, pool)
+    target_steps::link_inputs(arguments, objects, &declared, pool)
+}
+
+/// Whether no theorem covers what the program is made for, so that the code is compiled as an object and then linked.
+#[never_panics]
+fn is_unproved_only(arguments: &Arguments<'_>) -> bool {
+    arguments.is_arm64
+        || arguments.target_os == TargetOs::Windows
+        || arguments.image.is_some()
+        || arguments.imports_output.is_some()
+}
+
+#[never_panics]
+fn has_foreign(arguments: &Arguments<'_>) -> bool {
+    arguments.image.is_some() || arguments.imports_output.is_some() || !arguments.dlls.is_empty()
+}
+
+/// The types that foreign functions may take, if there can be any.
+#[never_panics]
+fn add_declared(arguments: &Arguments<'_>, bodies: &Bodies, out: &mut Vec<(ItemId, PackedDeclaration)>) {
+    if !has_foreign(arguments) {
+        return;
+    }
+    for it in bodies.declarations() {
+        out.push((it.id, it.declaration.clone()));
+    }
 }
 
 #[never_panics]
@@ -177,6 +222,8 @@ fn note_unproved() -> Result<(), String> {
 
 #[derive(Drop)]
 struct Build {
+    /// The types of crates whose bodies are gone from `bodies`.
+    declared: Vec<(ItemId, PackedDeclaration)>,
     /// Those of the crates that are already built, and those of the sources.
     objects: Vec<stored::Input>,
     own: Vec<Object>,
@@ -223,6 +270,7 @@ impl Build {
     #[never_panics]
     fn new() -> Self {
         Build {
+            declared: Vec::new(),
             objects: Vec::new(),
             own: Vec::new(),
             versions: Vec::new(),

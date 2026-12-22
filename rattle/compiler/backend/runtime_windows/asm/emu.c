@@ -166,7 +166,9 @@ static struct state *init(void **iat, u64 *cell) {
     CALL(fn_SetConsoleCP, SetConsoleOutputCP)(65001);   /* UTF-8 on the console */
     CALL(fn_SetConsoleCP, SetConsoleCP)(65001);
     st->iat = iat;
-    cell[0] = (u64)st;
+    /* Two threads may both make the program's first call here: the one that comes second takes the other's. */
+    u64 first = __sync_val_compare_and_swap(&cell[0], 0, (u64)st);
+    if (first) { CALL(fn_VirtualFree, VirtualFree)(st, 0, 0x8000); return (struct state *)first; }
     return st;
 }
 
@@ -201,7 +203,19 @@ static i64 win_path(void **iat, const char *path, const wchar *base, wchar *out)
     if (n >= PATH_UNITS / 2) return -ENAMETOOLONG;
     u64 at = 0;
     const char *p = path;
+    /* std takes a path apart at '/' alone. So a program that refuses ".." in a name that it was given wouldn't see one next
+       to a '\\', which Windows takes for a separator too. Nor would it see a colon, which on Windows names a hidden stream of
+       a file. Neither gets through here. */
+    for (u64 i = 0; i < n; i++) {
+        if (p[i] == ':' && !(i == 1 && ((p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z'))) return -EINVAL;
+        if (p[i] == '.' && p[i + 1] == '.') {
+            int starts = i == 0 || p[i - 1] == '/' || p[i - 1] == '\\', ends = p[i + 2] == 0 || p[i + 2] == '/' || p[i + 2] == '\\';
+            if (starts && ends && ((i && p[i - 1] == '\\') || p[i + 2] == '\\')) return -EINVAL;
+        }
+    }
     if (p[0] == '/') {
+        /* On Linux "//x" is "/x", and on Windows another computer's share. */
+        while (p[1] == '/' || p[1] == '\\') p++;
         /* "/c" or "/c/..." is drive C. "/" alone, or "/x/..." with a longer first part, is the
            current drive's root. */
         if (((p[1] >= 'a' && p[1] <= 'z') || (p[1] >= 'A' && p[1] <= 'Z')) && (p[2] == '/' || p[2] == 0)) {
@@ -215,6 +229,7 @@ static i64 win_path(void **iat, const char *path, const wchar *base, wchar *out)
         }
     } else if (base && !(p[1] == ':' && ((p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z'))) {
         while (*base && at < PATH_UNITS / 2) out[at++] = *base++;
+        if (*base) return -ENAMETOOLONG;
         if (at && out[at - 1] != '\\') out[at++] = '\\';
     }
     i32 m = CALL(fn_MultiByteToWideChar, MultiByteToWideChar)(65001, 8, p, -1, out + at, (i32)(PATH_UNITS - at));
@@ -241,7 +256,7 @@ static const wchar *dir_base(struct state *st, i64 dirfd, i64 *error) {
 static i64 linux_path(void **iat, const wchar *w, char *buf, u64 size) {
     u64 at = 0;
     if (w[0] && w[1] == ':') {
-        if (size < 3) return -ERANGE;
+        if (size < 4) return -ERANGE;
         buf[at++] = '/';
         buf[at++] = (char)(w[0] | 0x20);
         w += 2;
@@ -264,6 +279,33 @@ static i64 linux_path(void **iat, const wchar *w, char *buf, u64 size) {
 #define FILE_ATTRIBUTE_DIRECTORY 0x10u
 #define FILE_ATTRIBUTE_READONLY 0x1u
 #define INVALID_HANDLE ((HANDLE)(i64)-1)
+
+#define FILE_FLAG_OPEN_REPARSE_POINT 0x00200000u
+#define FILE_ATTRIBUTE_REPARSE_POINT 0x400u
+#define O_NOFOLLOW 0x20000
+#define ELOOP 40
+
+/* Whether a reparse point leads to another file or folder: a symbolic link or a junction. Other kinds, such as a file that
+   OneDrive hasn't fetched yet, are files like any. */
+static int leads_on(u32 attributes, u32 tag) {
+    return (attributes & FILE_ATTRIBUTE_REPARSE_POINT) && (tag == 0xa000000c || tag == 0xa0000003);
+}
+
+/* The same of an open file. What was opened without FILE_FLAG_OPEN_REPARSE_POINT is never one. */
+static int is_link(void **iat, HANDLE h) {
+    u32 info[2] = {0, 0};                                 /* FILE_ATTRIBUTE_TAG_INFO */
+    return CALL(fn_GetFileInformationByHandleEx, GetFileInformationByHandleEx)(h, 9, info, 8) && leads_on(info[0], info[1]);
+}
+
+/* And of a path. */
+static int is_link_at(void **iat, const wchar *path) {
+    HANDLE h = CALL(fn_CreateFileW, CreateFileW)(path, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, 0, 3,
+                                                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, 0);
+    if (h == INVALID_HANDLE) return 0;
+    int is = is_link(iat, h);
+    CALL(fn_CloseHandle, CloseHandle)(h);
+    return is;
+}
 
 static i64 do_open(void **iat, struct state *st, i64 dirfd, const char *path, u64 flags) {
     i64 error;
@@ -293,9 +335,16 @@ static i64 do_open(void **iat, struct state *st, i64 dirfd, const char *path, u6
     else if (flags & O_CREAT) disposition = 4;           /* OPEN_ALWAYS */
     else if (flags & O_TRUNC) disposition = 5;           /* TRUNCATE_EXISTING */
 
+    /* With O_NOFOLLOW the link itself is opened, and then refused, so that nothing can put a link there in between. */
+    u32 how = flags & O_NOFOLLOW ? FILE_FLAG_OPEN_REPARSE_POINT : 0;
+    if (how && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) && exists && !is_link_at(iat, w)) how = 0;
+    if (how && exists && (disposition == 2 || disposition == 5) && is_link_at(iat, w)) return -ELOOP;
     HANDLE h = CALL(fn_CreateFileW, CreateFileW)(w, access, FILE_SHARE_ALL, 0, disposition,
-                                                 FILE_FLAG_BACKUP_SEMANTICS | 0x80, 0);
+                                                 FILE_FLAG_BACKUP_SEMANTICS | 0x80 | how, 0);
     if (h == INVALID_HANDLE) return errno_of(CALL(fn_GetLastError, GetLastError)());
+    if (how && is_link(iat, h)) { CALL(fn_CloseHandle, CloseHandle)(h); return -ELOOP; }
+    /* In any folder, names such as CON and COM1 are devices, and reading one could wait forever. */
+    if (!is_dir && CALL(fn_GetFileType, GetFileType)(h) == 2) { CALL(fn_CloseHandle, CloseHandle)(h); return -EACCES; }
     i64 fd = new_fd(st, h, is_dir ? K_DIR : K_FILE, (u32)flags);
     if (fd < 0) { CALL(fn_CloseHandle, CloseHandle)(h); return fd; }
     if (is_dir) {
@@ -521,14 +570,16 @@ static i64 meta_at(void **iat, struct state *st, i64 dirfd, const char *path, u6
     if (error) return error;
     i64 len = win_path(iat, path, base, st->path_a);
     if (len < 0) return len;
+    int may_be_link = (flags & 0x100) && is_link_at(iat, st->path_a);   /* AT_SYMLINK_NOFOLLOW */
     HANDLE h = CALL(fn_CreateFileW, CreateFileW)(st->path_a, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, 0, 3,
-                                                 FILE_FLAG_BACKUP_SEMANTICS, 0);
+                                                 FILE_FLAG_BACKUP_SEMANTICS | (may_be_link ? FILE_FLAG_OPEN_REPARSE_POINT : 0), 0);
     if (h == INVALID_HANDLE) return errno_of(CALL(fn_GetLastError, GetLastError)());
     struct fd tmp;
     zero(&tmp, sizeof tmp);
     tmp.handle = h;
     tmp.kind = K_FILE;
     i64 r = meta_of(iat, &tmp, m);
+    if (r == 0 && may_be_link && is_link(iat, h)) m->mode = 0120777;
     CALL(fn_CloseHandle, CloseHandle)(h);
     return r;
 }
@@ -608,7 +659,9 @@ static i64 do_getdents(void **iat, struct fd *f, u8 *out, u64 size) {
         wr64(d, file_id ? file_id : 1);
         wr64(d + 8, put + reclen);
         wr16(d + 16, (u32)reclen);
-        d[18] = (attributes & FILE_ATTRIBUTE_DIRECTORY) ? 4 : 8;   /* DT_DIR, DT_REG */
+        /* A reparse point has its tag where others have the size of their extended attributes. A link isn't a folder, or what
+           deletes a folder with all in it would go on where the link leads. */
+        d[18] = leads_on(attributes, rd32(e + 64)) ? 10 : (attributes & FILE_ATTRIBUTE_DIRECTORY) ? 4 : 8;   /* DT_LNK, DT_DIR, DT_REG */
         for (i32 i = 0; i < n; i++) d[19 + i] = (u8)utf8[i];
         put += reclen;
         if (next == 0) f->dir_at = f->dir_used;
@@ -775,7 +828,13 @@ static i64 do_setsockopt(struct state *st, struct fd *f, u32 level, u32 option, 
         value = (const u8 *)&millis;
         size = 4;
     }
-    return NET(fn_setsockopt, setsockopt)(f->handle, (i32)(o >> 16), (i32)(o & 0xffff), value, (i32)size) ? net_failed(st) : 0;
+    /* Windows may read more than it is told the value has, and so past the end of the caller's memory. */
+    if (size < 4) return -EINVAL;
+    u8 whole[64];
+    zero(whole, sizeof whole);
+    if (size > 64) size = 64;
+    for (i64 i = 0; i < size; i++) whole[i] = value[i];
+    return NET(fn_setsockopt, setsockopt)(f->handle, (i32)(o >> 16), (i32)(o & 0xffff), whole, (i32)size) ? net_failed(st) : 0;
 }
 
 static i64 do_getsockopt(struct state *st, struct fd *f, u32 level, u32 option, u8 *value, i32 *room) {
@@ -995,9 +1054,24 @@ static i64 open_hosts(void **iat, struct state *st) {
     return fd;
 }
 
+typedef HANDLE (API *fn_LoadLibraryExW)(const wchar *, HANDLE, u32);
+
+/* Windows looks for a DLL beside the program first, and so in a folder of downloads. One of Windows' own is taken from its
+   system folder here, whatever lies beside the program. */
+static HANDLE load_library(void **iat, const char *name) {
+    fn_LoadLibraryExW load = (fn_LoadLibraryExW)CALL(fn_GetProcAddress, GetProcAddress)(
+        CALL(fn_LoadLibraryA, LoadLibraryA)("kernel32.dll"), "LoadLibraryExW");
+    wchar wide[1024];
+    if (!load || CALL(fn_MultiByteToWideChar, MultiByteToWideChar)(65001, 8, name, -1, wide, 1024) <= 0) return 0;
+    int is_name = 1;
+    for (u32 i = 0; wide[i]; i++) if (wide[i] == '\\' || wide[i] == '/' || wide[i] == ':') is_name = 0;
+    HANDLE h = is_name ? load(wide, 0, 0x800) : 0;      /* LOAD_LIBRARY_SEARCH_SYSTEM32 */
+    return h ? h : load(wide, 0, 0);
+}
+
 /* The name servers that Windows uses, as /etc/resolv.conf lists them. */
 static i64 open_resolv(void **iat, struct state *st) {
-    HANDLE help = CALL(fn_LoadLibraryA, LoadLibraryA)("iphlpapi.dll");
+    HANDLE help = load_library(iat, "iphlpapi.dll");
     fn_GetNetworkParams get = help ? (fn_GetNetworkParams)CALL(fn_GetProcAddress, GetProcAddress)(help, "GetNetworkParams") : 0;
     if (!get) return -ENOENT;
     u32 room = 65536;
@@ -1071,7 +1145,7 @@ __attribute__((used, ms_abi)) i64 window_procedure(HANDLE window, u32 message, u
 static i64 win32(void **iat, struct state *st, i64 nr, struct args *a) {
     switch (nr) {
     case 0x7000: {                                  /* win32_library(name) */
-        HANDLE h = CALL(fn_LoadLibraryA, LoadLibraryA)((const char *)A0);
+        HANDLE h = load_library(iat, (const char *)A0);
         return h ? (i64)h : errno_of(CALL(fn_GetLastError, GetLastError)());
     }
     case 0x7001: {                                  /* win32_symbol(library, name) */
@@ -1136,7 +1210,7 @@ static i64 call_locked(void **iat, struct state *st, i64 nr, struct args *a);
 /* Called by dispatch.S on the thread's Windows stack: `cell` is the runtime's cell (state, TLS
    index), and the import table follows it. */
 __attribute__((used, ms_abi)) i64 emulate(i64 nr, struct args *a, void **iat, u64 *cell) {
-    struct state *st = (struct state *)cell[0];
+    struct state *st = (struct state *)__atomic_load_n(&cell[0], __ATOMIC_ACQUIRE);
     if (!st) {
         st = init(iat, cell);
         if (!st) return -ENOMEM;
@@ -1245,7 +1319,7 @@ static i64 call_locked(void **iat, struct state *st, i64 nr, struct args *a) {
         fill_stat((u8 *)A1, &m);
         return 0;
     case 4: case 6:                                     /* stat, lstat */
-        if ((r = meta_at(iat, st, AT_FDCWD, (const char *)A0, 0, &m)) < 0) return r;
+        if ((r = meta_at(iat, st, AT_FDCWD, (const char *)A0, nr == 6 ? 0x100 : 0, &m)) < 0) return r;
         fill_stat((u8 *)A1, &m);
         return 0;
     case 262:                                           /* newfstatat */
@@ -1287,6 +1361,8 @@ static i64 call_locked(void **iat, struct state *st, i64 nr, struct args *a) {
                      : CALL(fn_DeleteFileW, DeleteFileW)(st->path_a);
         if (!ok) {
             u32 e = CALL(fn_GetLastError, GetLastError)();
+            /* A link to a folder goes as a folder does, and what it leads to stays. */
+            if (!dir && e == 5 && is_link_at(iat, st->path_a) && CALL(fn_RemoveDirectoryW, RemoveDirectoryW)(st->path_a)) return 0;
             return (!dir && e == 5 && (CALL(fn_GetFileAttributesW, GetFileAttributesW)(st->path_a) & 0x10)) ? -EISDIR : errno_of(e);
         }
         return 0;

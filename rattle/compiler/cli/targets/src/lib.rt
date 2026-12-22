@@ -1,0 +1,230 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! The steps that link, for every target. Those of `cli` are for x86-64 Linux only, and proved; this crate isn't, and nothing that
+//! is proved depends on it.
+
+#![targets("x86_64-linux")]
+
+mod dlls;
+
+use other_adapters::other::Convention;
+use base::ItemId;
+use cli::arguments::Arguments;
+use cli::steps::{boundary_of, check_versions, image_error, link_error, open_objects, pruned, read_objects};
+use cli::stored::{self, Input};
+use cli::{disk, messages};
+use driver::TargetOs;
+use hosted::Image;
+use mir::PackedDeclaration;
+use object::Object;
+use pool::Pool;
+
+/// The arguments, where `@FILE` stands for the lines of a file. Windows takes no command line of over 32,767 characters.
+pub fn with_files(words: Vec<String>) -> Result<Vec<String>, String> {
+    let mut all = Vec::new();
+    for word in words {
+        let Some(path) = word.strip_prefix('@') else {
+            all.push(word);
+            continue;
+        };
+        let bytes = disk::read(path)?;
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Err(format!("error: {path} isn't UTF-8"));
+        };
+        for line in text.lines() {
+            if !line.is_empty() {
+                all.push(String::from(line));
+            }
+        }
+    }
+    Ok(all)
+}
+
+pub fn imports(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
+    let (_, objects) = read_objects(arguments, pool)?;
+    let boundary = boundary_of(arguments, &objects)?;
+    disk::write(arguments.output, &hosted::imports(&boundary, arguments.is_arm64))
+}
+
+pub fn link(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
+    let (versions, inputs) = open_objects(arguments, pool)?;
+    check_versions(&versions)?;
+    link_inputs(arguments, inputs, &[], pool)
+}
+
+/// Loads only the code that stays, unless the program has an image. `declared` has the sources' types, which foreign functions may
+/// take, and whose recipes a build leaves out.
+pub fn link_inputs(
+    arguments: &Arguments<'_>,
+    inputs: Vec<Input>,
+    declared: &[(ItemId, PackedDeclaration)],
+    pool: &Pool,
+) -> Result<(), String> {
+    if let Some(path) = arguments.imports_output {
+        let objects = stored::load_whole(inputs, pool)?;
+        let boundary = boundary_of(arguments, &objects)?;
+        return disk::write(path, &hosted::imports(&boundary, arguments.is_arm64));
+    }
+    if let Some(path) = arguments.image {
+        return link_hosted(arguments, path, stored::load_whole(inputs, pool)?, declared, pool);
+    }
+    if arguments.target_os == TargetOs::Windows && !arguments.dlls.is_empty() {
+        return link_with_dlls(arguments, stored::load_whole(inputs, pool)?, declared, pool);
+    }
+    check_needs_no_image(&stored::load_crossings(&inputs, pool)?, arguments.target_os)?;
+
+    let main = ItemId::root(arguments.crate_name).child("main");
+    let needed = stored::load_reached(&inputs, main, pool)?;
+    parallel::leave(pool, inputs);
+
+    let (limits, config) = (arguments.limits, arguments.runtime());
+    let linked = if arguments.is_arm64 {
+        other_targets::link_arm64_program(needed, arguments.crate_name, limits, config, pool)
+    } else if arguments.target_os == TargetOs::Windows {
+        other_targets::link_windows_program(needed, arguments.crate_name, &[], None, limits, config, pool)
+    } else {
+        codegen::link_program(needed, arguments.crate_name, limits, config, pool).map_err(|error| other_targets::Error::Build(error))
+    };
+    let program = linked.map_err(|error| problem(arguments, &error))?;
+
+    let outcome = disk::write_executable(arguments.output, &program);
+    parallel::leave(pool, program.into_runs());
+    outcome
+}
+
+fn problem(arguments: &Arguments<'_>, error: &other_targets::Error) -> String {
+    match error {
+        other_targets::Error::Build(error) => link_error(arguments, error),
+        other_targets::Error::Untranslated(name, why) => format!(
+            "error: the code of `{}` has no ARM64 translation yet ({why}); `--target aarch64-linux` takes no crate that was built with `-O3`",
+            name.as_str(),
+        ),
+    }
+}
+
+fn check_needs_no_image(objects: &[Object], target: TargetOs) -> Result<(), String> {
+    match adapters::needs_image(objects) {
+        Some(it) if target == TargetOs::Windows => Err(format!("error: {}", messages::needs_dll(it.as_str()))),
+        Some(it) => Err(format!("error: {}", messages::needs_image(it.as_str()))),
+        None => Ok(()),
+    }
+}
+
+/// Links a Windows program that calls the functions of DLLs.
+fn link_with_dlls(
+    arguments: &Arguments<'_>,
+    objects: Vec<Object>,
+    declared: &[(ItemId, PackedDeclaration)],
+    pool: &Pool,
+) -> Result<(), String> {
+    let mut found = Vec::new();
+    for path in &arguments.dlls {
+        found.push(dlls::read(path)?);
+    }
+    let imported = adapters::imported_names(&objects);
+    let (dlls, slots) = dlls::choose(&found, &imported)?;
+
+    let (objects, _) =
+        other_adapters::add_for(objects, declared, arguments.limits, Convention::Windows, other_adapters::windows::veneer)
+            .map_err(|error| format!("error: {}", messages::adapter_error(&error)))?;
+    let main = ItemId::root(arguments.crate_name).child("main");
+    let mut needed = pruned(objects, vec![main], pool);
+    needed.push(Object::new(other_adapters::windows::definitions(&slots), Vec::new()));
+
+    let (limits, config) = (arguments.limits, arguments.runtime());
+    // `ExitProcess` is the first function that the runtime imports.
+    let exit = other_adapters::windows::exit(0);
+    let program = other_targets::link_windows_program(needed, arguments.crate_name, &dlls, Some(exit), limits, config, pool)
+        .map_err(|error| problem(arguments, &error))?;
+    disk::write_executable(arguments.output, &program)
+}
+
+fn link_hosted(
+    arguments: &Arguments<'_>,
+    path: &str,
+    objects: Vec<Object>,
+    declared: &[(ItemId, PackedDeclaration)],
+    pool: &Pool,
+) -> Result<(), String> {
+    let mut image = Image::new(disk::read(path)?).map_err(|error| image_error(path, &error))?;
+    if image.is_arm64() != arguments.is_arm64 {
+        return Err(format!("error: `{path}` is for another processor than `--target`"));
+    }
+    if arguments.is_arm64 {
+        return link_hosted_arm64(arguments, path, image, objects, declared, pool);
+    }
+    let boundary = boundary_of(arguments, &objects)?;
+    let objects = other_adapters::add(objects, declared, arguments.limits).map_err(
+        |error| format!("error: {}", messages::adapter_error(&error)),
+    )?;
+    let mut needed = pruned(objects, boundary.roots(), pool);
+    let stubs = image
+        .stubs(&boundary, &needed)
+        .map_err(|error| image_error(path, &error))?;
+    // The runtime calls some of the stubs, so all of them stay.
+    needed.push(stubs);
+
+    let main_crate = if boundary.is_library() {
+        None
+    } else {
+        Some(arguments.crate_name)
+    };
+    let (limits, config) = (arguments.limits, arguments.runtime());
+    let program = codegen::link_hosted(
+        needed,
+        main_crate,
+        limits,
+        config,
+        arguments.foreign_stack,
+        pool,
+    )
+    .map_err(|error| link_error(arguments, &error))?;
+    let executable = image
+        .join(program)
+        .map_err(|error| image_error(path, &error))?;
+    disk::write_executable(arguments.output, &executable)
+}
+
+/// The same for ARM64, where the veneers and the image's stubs are ARM64 code already.
+fn link_hosted_arm64(
+    arguments: &Arguments<'_>,
+    path: &str,
+    mut image: Image,
+    objects: Vec<Object>,
+    declared: &[(ItemId, PackedDeclaration)],
+    pool: &Pool,
+) -> Result<(), String> {
+    let boundary = boundary_of(arguments, &objects)?;
+    let (objects, veneers) =
+        other_adapters::add_for(objects, declared, arguments.limits, Convention::Arm64, hosted::arm64::veneer)
+            .map_err(|error| format!("error: {}", messages::adapter_error(&error)))?;
+    let needed = pruned(objects, boundary.roots(), pool);
+    let stubs = image.stubs(&boundary, &needed).map_err(|error| image_error(path, &error))?;
+
+    let (mut translated, mut natives) = (Vec::new(), vec![stubs]);
+    for object in &needed {
+        let (mut theirs, mut ours) = (Vec::new(), Vec::new());
+        for batch in object.batches() {
+            for definition in batch.definitions() {
+                if veneers.contains(&definition.symbol()) {
+                    theirs.push(definition.clone());
+                } else {
+                    ours.push(definition.clone());
+                }
+            }
+        }
+        if !theirs.is_empty() {
+            natives.push(Object::new(theirs, object.imports().to_vec()));
+        }
+        translated.push(Object::new(ours, object.imports().to_vec()));
+    }
+
+    let main_crate = if boundary.is_library() { None } else { Some(arguments.crate_name) };
+    let (limits, config) = (arguments.limits, arguments.runtime());
+    let (ending, stack) = (boundary.thread_end(&needed), arguments.foreign_stack);
+    let program = other_targets::link_hosted_arm64(translated, natives, main_crate, ending, limits, config, stack, pool)
+        .map_err(|error| problem(arguments, &error))?;
+    let executable = image.join(program).map_err(|error| image_error(path, &error))?;
+    disk::write_executable(arguments.output, &executable)
+}

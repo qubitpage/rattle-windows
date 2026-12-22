@@ -1,7 +1,7 @@
 // Copyright 2026 Qubitpage
 // SPDX-License-Identifier: Apache-2.0
 
-//! Turns the x86-64 code of the baseline and quick generators and of the runtime into ARM64 code, a function at a time,
+//! Turns the x86-64 code of the compiler's generators and of the runtime into ARM64 code, a function at a time,
 //! before linking. Those write only some forms of instruction, and `decode` knows exactly these: anything else is an error
 //! when a program is built, and never a guess.
 //!
@@ -11,8 +11,8 @@
 //!   along every way there, and `needed` finds where nothing reads them.
 //! - x86 never lets another thread see two loads or two stores in another order than the program's. ARM64 does. In the
 //!   runtime's code (`is_shared`) there is a barrier after each load and before each store, but for those by `rsp` and
-//!   `rbp`, which are the thread's own. In a program's code only atomic operations may race. Both generators load an atomic
-//!   into `rax`; the quick one stores it from `rax`, and the baseline one by `mov [rdi], rsi`. So the barriers are there.
+//!   `rbp`, which are the thread's own. In a program's code only atomic operations may race. All generators load an atomic
+//!   into `rax`; the quick one stores it from `rax`, and the others by `mov [rdi], rsi`. So the barriers are there.
 //! - A reference to another item is a word in the code with the distance, which the linker fills in.
 //!
 //! No theorem covers this.
@@ -30,6 +30,9 @@ use emit::{Emitter, Flags};
 
 /// `mov x28, sp`: what a program does before its translated start.
 pub const FIRST_INSTRUCTION: u32 = 0x9100_03fc;
+
+/// `sub sp, sp, #64, lsl #12`: 256 KiB, which is more than starting takes.
+pub const LOWER_STACK: u32 = 0xd141_03ff;
 
 /// A thread's last code: it unmaps the `rsi` bytes at `rdi`, unless that is 0, and exits. It uses no stack, as that may be
 /// what it unmaps, or another thread's by now.
@@ -61,7 +64,8 @@ pub struct Reference {
 
 pub struct Translated {
     pub bytes: Vec<u8>,
-    /// Where each reference's word is, in the order of the references. It holds the target's address less its own.
+    /// Where each reference's word is, in the order of the references, and then that of each system call, which refers to the
+    /// routine for them. It holds the target's address less its own.
     pub words: Vec<u32>,
 }
 
@@ -73,12 +77,26 @@ fn describe(bytes: &[u8], at: usize) -> String {
     text
 }
 
-pub fn translate(bytes: &[u8], references: &[Reference], is_shared: bool) -> Result<Translated, String> {
+/// A jump table of the optimizing generator: where it is, and where each of its entries leads.
+struct Table {
+    at: usize,
+    entries: Vec<usize>,
+}
+
+fn word(bytes: &[u8], at: usize) -> i32 {
+    (bytes[at] as u32 | (bytes[at + 1] as u32) << 8 | (bytes[at + 2] as u32) << 16 | (bytes[at + 3] as u32) << 24) as i32
+}
+
+/// `is_shared` says that this is the runtime's code for several threads, and `is_optimized` that the code may be the
+/// optimizing generator's, which puts jump tables and constants after it.
+pub fn translate(bytes: &[u8], references: &[Reference], is_shared: bool, is_optimized: bool) -> Result<Translated, String> {
     // Every instruction's place, first.
     let mut insts: Vec<(usize, Inst)> = Vec::new();
     let mut at = 0;
-    let mut next = 0;
-    while at < bytes.len() {
+    let (mut next, mut system_calls) = (0, 0);
+    // Where tables start, and the constants, if there are any.
+    let (mut starts, mut pool): (Vec<usize>, Option<usize>) = (Vec::new(), None);
+    while at < bytes.len() && pool != Some(at) && !starts.contains(&at) {
         let (inst, size) = match decode(&bytes[at..]) {
             Some(it) => it,
             None => return Err(describe(bytes, at)),
@@ -102,21 +120,70 @@ pub fn translate(bytes: &[u8], references: &[Reference], is_shared: bool) -> Res
                 next += 1;
             }
         }
+        if let Inst::SystemCall = inst {
+            inst = Inst::CallTo(references.len() + system_calls);
+            system_calls += 1;
+        }
+        if is_optimized && let Inst::LoadAddress(r, distance) = inst {
+            let to = (at + size) as i64 + distance as i64;
+            let follower = decode(&bytes[at + size..]).map(|it| it.0);
+            match follower {
+                // The baseline generator's, whose entries are jumps.
+                Some(Inst::Alu(0, 8, 0, Operand::Reg(added))) if added == r => {}
+                Some(Inst::LoadSigned(4, _, a)) if a.base == r && a.scale == 2 && a.offset == 0 && a.index != decode::NONE => {
+                    if to < 0 || to > bytes.len() as i64 {
+                        return Err(format!("a table out of the code {}", describe(bytes, at)));
+                    }
+                    if !starts.contains(&(to as usize)) {
+                        starts.push(to as usize);
+                    }
+                }
+                _ => {
+                    let start = to + 16;
+                    if start < at as i64 || start % 16 != 0 || start >= bytes.len() as i64 || pool.is_some_and(|it| it as i64 != start) {
+                        return Err(format!("an address of something else {}", describe(bytes, at)));
+                    }
+                    pool = Some(start as usize);
+                    inst = Inst::LoadPool(r);
+                }
+            }
+        }
         insts.push((at, inst));
         at += size;
     }
+    starts.sort();
     if next != references.len() {
         return Err(String::from("a reference in no instruction"));
     }
-    let end = bytes.len();
+    let end = at;
     let after = |insts: &Vec<(usize, Inst)>, k: usize| if k + 1 < insts.len() { insts[k + 1].0 } else { end };
 
     // Where each jump leads, by the instruction's index.
-    let mut index_at = vec![u32::MAX; end + 1];
+    let mut index_at = vec![u32::MAX; bytes.len() + 1];
     for (k, (at, _)) in insts.iter().enumerate() {
         index_at[*at] = k as u32;
     }
     index_at[end] = insts.len() as u32;
+    let mut is_in_table = vec![false; insts.len() + 1];
+    let mut tables = Vec::new();
+    for (k, start) in starts.iter().enumerate() {
+        let limit = if k + 1 < starts.len() { starts[k + 1] } else { pool.unwrap_or(bytes.len()) };
+        let (mut entries, mut at) = (Vec::new(), *start);
+        while at + 4 <= limit {
+            let to = *start as i64 + word(bytes, at) as i64;
+            // Before the constants there may be bytes that fill up the space.
+            if to < 0 || to >= end as i64 || index_at[to as usize] == u32::MAX {
+                break;
+            }
+            is_in_table[index_at[to as usize] as usize] = true;
+            entries.push(to as usize);
+            at += 4;
+        }
+        if entries.is_empty() || k + 1 < starts.len() && at != limit || limit - at > 15 {
+            return Err(format!("a table that isn't clear {}", describe(bytes, *start)));
+        }
+        tables.push(Table { at: *start, entries });
+    }
     let mut leads = vec![NOWHERE; insts.len()];
     let mut is_target = vec![false; insts.len() + 1];
     for k in 0..insts.len() {
@@ -125,6 +192,9 @@ pub fn translate(bytes: &[u8], references: &[Reference], is_shared: bool) -> Res
             _ => continue,
         };
         let to = after(&insts, k) as i64 + distance as i64;
+        if let Inst::LoadAddress(..) = insts[k].1 && tables.iter().any(|it| it.at as i64 == to) {
+            continue;
+        }
         if to < 0 || to > end as i64 || index_at[to as usize] == u32::MAX {
             return Err(format!("a jump out of the code or into an instruction {}", describe(bytes, insts[k].0)));
         }
@@ -140,6 +210,8 @@ pub fn translate(bytes: &[u8], references: &[Reference], is_shared: bool) -> Res
             match (insts[k - 2].1, insts[k - 1].1) {
                 (Inst::ImulBy(w, r, from, 5), Inst::Alu(0, _, _, _)) => insts[k - 2].1 = Inst::ImulBy(w, r, from, 4),
                 (Inst::LoadAddress(table, _), Inst::Alu(0, 8, 0, Operand::Reg(added))) if table == added => insts[k - 1].1 = Inst::AddEntry(table),
+                // The offsets of the optimizing generator's tables were made anew.
+                (Inst::LoadSigned(4, 0, a), Inst::Alu(0, 8, 0, Operand::Reg(added))) if a.base == added && !tables.is_empty() => {}
                 (_, Inst::Alu(0, ..)) => return Err(format!("another form of table {}", describe(bytes, insts[k].0))),
                 _ => {}
             }
@@ -158,19 +230,36 @@ pub fn translate(bytes: &[u8], references: &[Reference], is_shared: bool) -> Res
     }
 
     let needed = needed(&insts, &leads);
-    let known = known(&insts, &leads, &is_target);
-    // No instruction becomes more than 16 times as long.
-    let mut out = Emitter::new(references.len(), is_shared, end < 1 << 16);
-    let mut places = vec![u32::MAX; end + 1];
+    let known = known(&insts, &leads, &is_target, &is_in_table);
+    // Hardly any instruction becomes more than 16 times as long.
+    let mut out = Emitter::new(references.len() + system_calls, is_shared, is_optimized, end < 1 << 15);
+    let mut places = vec![u32::MAX; bytes.len() + 1];
     for k in 0..insts.len() {
         let (at, inst) = insts[k];
         out.flags = known[k];
         places[at] = out.here();
+        out.is_joined = false;
+        if let Inst::SignsWide(_, _, v) = inst {
+            out.is_joined = k > 0 && !is_target[k] && matches!(insts[k - 1].1, Inst::Join(d, _, _) if d == v);
+            if !out.is_joined && v != 15 {
+                return Err(format!("signs of 32 bytes {}", describe(bytes, at)));
+            }
+        }
+        if let Inst::Join(d, _, _) = inst && !matches!(insts.get(k + 1), Some((_, Inst::SignsWide(_, _, v))) if *v == d) {
+            return Err(format!("32 bytes in a register {}", describe(bytes, at)));
+        }
         if let Err(why) = out.inst(&inst, after(&insts, k), needed[k + 1]) {
             return Err(format!("{} {}", why, describe(bytes, at)));
         }
     }
     places[end] = out.here();
+    for table in &tables {
+        places[table.at] = out.here();
+        out.table(&table.entries);
+    }
+    if let Some(start) = pool {
+        out.constants(&bytes[start..]);
+    }
     out.finish(&places)
 }
 
@@ -191,6 +280,12 @@ fn effect(inst: &Inst) -> Effect {
             _ => Flags::Logic,
         }),
         Inst::Test(..) => Sets(Flags::Logic),
+        Inst::One(2, ..) => Keeps,
+        Inst::One(3, ..) => Sets(Flags::Sub),
+        Inst::One(..) => Sets(Flags::Step),
+        Inst::AndNot(..) => Sets(Flags::Logic),
+        Inst::Lowest(..) => Sets(Flags::Sign),
+        Inst::Bit(..) => Sets(Flags::Product),
         Inst::ShiftBy(_, _, _, 0) => Keeps,
         Inst::ShiftBy(4 | 5 | 7, ..) => Sets(Flags::Sign),
         Inst::Imul(..) | Inst::ImulBy(..) | Inst::Wide(4 | 5, ..) => Sets(Flags::Product),
@@ -242,7 +337,7 @@ fn needed(insts: &[(usize, Inst)], leads: &[u32]) -> Vec<bool> {
 }
 
 /// What set the flags last, before each instruction. Where ways meet that differ, it is unknown.
-fn known(insts: &[(usize, Inst)], leads: &[u32], is_target: &[bool]) -> Vec<Flags> {
+fn known(insts: &[(usize, Inst)], leads: &[u32], is_target: &[bool], is_in_table: &[bool]) -> Vec<Flags> {
     let mut known: Vec<Option<Flags>> = vec![None; insts.len() + 1];
     // A function's start, and what only an address leads to, such as a table's entries.
     known[0] = Some(Flags::Unknown);
@@ -253,7 +348,7 @@ fn known(insts: &[(usize, Inst)], leads: &[u32], is_target: &[bool]) -> Vec<Flag
         }
     }
     for k in 0..insts.len() {
-        if !is_led_to[k] && (is_target[k] || k > 0 && !goes_on(&insts[k - 1].1)) {
+        if is_in_table[k] || !is_led_to[k] && (is_target[k] || k > 0 && !goes_on(&insts[k - 1].1)) {
             known[k] = Some(Flags::Unknown);
         }
     }

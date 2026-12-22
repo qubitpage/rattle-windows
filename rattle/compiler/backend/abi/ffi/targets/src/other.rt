@@ -1,0 +1,658 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! Adapters between our calling convention and C's on Windows and on ARM64 Linux.
+//!
+//! Here an adapter knows no register of C's. It works with a *frame of C's*, which has a word for each of them:
+//!
+//! | Words | Windows x64 | ARM64 |
+//! | --- | --- | --- |
+//! | From 0 | The arguments' slots, each of which goes in a word register and a float one, or on the stack | `x0` to `x7` |
+//! | 8 | | `x8`, for a large result's address |
+//! | 10 to 17 | | `d0` to `d7` |
+//! | From 18 | | The arguments on the stack |
+//!
+//! A result is in the first words again, or the first floats. `_call_foreign` is written for each processor. It takes C's
+//! function in `r12`, the frame in `r13` and how many words it has in `rbx`. When C calls us, the function it knows makes
+//! such a frame, and the body here gets its address in `r10`, and that of the arguments on the stack in its word 9.
+//!
+//! No theorem covers these.
+
+use crate::value::{Floats, Value, values};
+use adapters::plan::{FLOAT_REGISTERS, WORD_REGISTERS, aligned};
+use assembler::AluOp::{And, Cmp};
+use assembler::Instruction::{Alu, Cmov, FromXmm, Lea, Mov, Ret, SignExtend, Store, ToXmm, ZeroExtend};
+use assembler::Register::{R8, R9, R10, R11, R12, R13, R15, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp};
+use assembler::RelativeOp::{Call, JumpIf, LoadAddress};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::Width::{Bits8, Bits16, Bits32, Bits64};
+use assembler::{Address, Assembler, Condition, Precision, Register, Xmm};
+use base::{ItemId, Name};
+use foreign::{Crossing, Role};
+use layout::Types;
+use limits::MAX_TYPE_BYTES;
+use object::{Code, Declaration, Runtime, Symbol, foreign_id};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Convention {
+    Windows,
+    Arm64,
+}
+
+/// Where a large result's address goes on ARM64.
+const RESULT_WORD: u64 = 8;
+
+/// Where the callback's frame says that the arguments on the stack are.
+const STACK_WORD: u64 = 9;
+
+const FIRST_FLOAT: u64 = 10;
+
+const FIRST_ON_STACK: u64 = 18;
+
+const ARM_REGISTERS: u8 = 8;
+
+/// Rattle gives a result of up to this many bytes back in these registers.
+const MAX_RETURNED: u64 = 56;
+
+const WIDE_RESULT: [Register; 7] = [Rax, Rdx, Rcx, Rsi, Rdi, R8, R9];
+
+/// An address for an empty slice of any type.
+const DANGLING: i32 = 4096;
+
+/// It calls the function in `r12` with the frame in `r13`.
+pub fn call_foreign() -> Declaration {
+    routine("_call_foreign")
+}
+
+/// On ARM64, C's stack pointer goes where a signal's handler can't reach our stack.
+pub fn settle() -> Declaration {
+    routine("_settle")
+}
+
+/// Where a function that C calls sets up our stack.
+pub fn from_foreign() -> Declaration {
+    routine("_from_foreign")
+}
+
+/// The body for a function that C calls, whose name is that of the adapter.
+pub fn body_of(crossing: &Crossing) -> Declaration {
+    routine(&format!("body of {}", crossing.name().as_str()))
+}
+
+fn routine(name: &str) -> Declaration {
+    Declaration::new(Symbol::Function(foreign_id("main").child(name)), Name::new(name), Vec::new())
+}
+
+/// Part of a value, and the word of C's frame that has it.
+#[derive(Clone, Copy)]
+struct Part {
+    /// How far into the value it is, and its bytes.
+    offset: u64,
+    size: u64,
+    word: u64,
+}
+
+/// Where C has a value.
+#[derive(Clone, Drop)]
+enum Theirs {
+    Parts(Vec<Part>),
+    /// In our memory or its own, whose address is in this word.
+    Behind(u64),
+}
+
+/// Where Rattle has a word.
+#[derive(Clone, Copy)]
+enum Ours {
+    Word(u8),
+    Float(u8),
+    /// This many bytes into the arguments on the stack.
+    Stack(u64),
+}
+
+#[derive(Clone, Drop)]
+struct Argument {
+    value: Value,
+    /// Two of them only past 8 bytes. A large value has the word with its address.
+    ours: Vec<Ours>,
+    theirs: Theirs,
+}
+
+#[derive(Drop)]
+struct Plan {
+    arguments: Vec<Argument>,
+    returned: Value,
+    result: Theirs,
+    our_stack: u64,
+    /// The words of C's frame.
+    words: u64,
+}
+
+#[derive(Drop)]
+struct OurSlots {
+    words: u8,
+    floats: u8,
+    stack: u64,
+}
+
+impl OurSlots {
+    fn word(&mut self) -> Ours {
+        if self.words < WORD_REGISTERS {
+            self.words += 1;
+            return Ours::Word(self.words - 1);
+        }
+        self.stack = self.stack.saturating_add(8);
+        Ours::Stack(self.stack - 8)
+    }
+
+    fn float(&mut self) -> Ours {
+        if self.floats < FLOAT_REGISTERS {
+            self.floats += 1;
+            return Ours::Float(self.floats - 1);
+        }
+        self.word()
+    }
+}
+
+#[derive(Drop)]
+struct TheirSlots {
+    convention: Convention,
+    words: u8,
+    floats: u8,
+    /// In bytes.
+    stack: u64,
+}
+
+impl TheirSlots {
+    fn take(&mut self, value: Value) -> Theirs {
+        match self.convention {
+            Convention::Windows => {
+                let word = self.words as u64;
+                self.words = self.words.saturating_add(1);
+                if fits_slot(value.size) {
+                    Theirs::Parts(vec![Part { offset: 0, size: value.size, word }])
+                } else {
+                    Theirs::Behind(word)
+                }
+            }
+            Convention::Arm64 => self.take_arm64(value),
+        }
+    }
+
+    fn take_arm64(&mut self, value: Value) -> Theirs {
+        if let Some(floats) = value.floats {
+            if self.floats + floats.count <= ARM_REGISTERS {
+                let first = self.floats;
+                self.floats += floats.count;
+                return Theirs::Parts(floats_from(floats, FIRST_FLOAT + first as u64));
+            }
+            self.floats = ARM_REGISTERS;
+            return self.on_stack(value);
+        }
+        if value.is_large() {
+            return Theirs::Behind(if self.words < ARM_REGISTERS {
+                self.words += 1;
+                self.words as u64 - 1
+            } else {
+                self.stack = self.stack.saturating_add(8);
+                FIRST_ON_STACK + self.stack / 8 - 1
+            });
+        }
+        if value.align == 16 && self.words % 2 == 1 {
+            self.words += 1;
+        }
+        let count = if value.size > 8 { 2 } else { 1 };
+        if self.words + count <= ARM_REGISTERS {
+            let first = self.words as u64;
+            self.words += count;
+            return Theirs::Parts(words_from(value.size, first));
+        }
+        self.words = ARM_REGISTERS;
+        self.on_stack(value)
+    }
+
+    fn on_stack(&mut self, value: Value) -> Theirs {
+        if value.align == 16 {
+            self.stack = aligned(self.stack);
+        }
+        let first = FIRST_ON_STACK + self.stack / 8;
+        self.stack = self.stack.saturating_add(value.size.saturating_add(7) & !7);
+        Theirs::Parts(words_from(value.size, first))
+    }
+
+    fn frame_words(&self) -> u64 {
+        let words = match self.convention {
+            Convention::Windows => (self.words as u64).max(4),
+            Convention::Arm64 => FIRST_ON_STACK + self.stack / 8,
+        };
+        words + words % 2
+    }
+}
+
+/// Windows passes these in a slot, and all else by its address.
+fn fits_slot(size: u64) -> bool {
+    matches!(size, 1 | 2 | 4 | 8)
+}
+
+fn words_from(size: u64, first: u64) -> Vec<Part> {
+    let (mut parts, mut offset) = (Vec::new(), 0);
+    while offset < size {
+        parts.push(Part { offset, size: (size - offset).min(8), word: first + offset / 8 });
+        offset += 8;
+    }
+    parts
+}
+
+fn floats_from(floats: Floats, first: u64) -> Vec<Part> {
+    let mut parts = Vec::new();
+    for index in 0..floats.count as u64 {
+        parts.push(Part { offset: index * floats.size, size: floats.size, word: first + index });
+    }
+    parts
+}
+
+impl Plan {
+    fn new(types: &mut Types<'_>, crossing: &Crossing, convention: Convention) -> Option<Plan> {
+        let (parameters, returned) = values(types, crossing)?;
+        let mut ours = OurSlots { words: 0, floats: 0, stack: 0 };
+        let mut theirs = TheirSlots { convention, words: 0, floats: 0, stack: 0 };
+
+        let result = if returned.size == 0 {
+            Theirs::Parts(Vec::new())
+        } else {
+            match convention {
+                Convention::Windows if fits_slot(returned.size) => {
+                    let word = if returned.is_float { 1 } else { 0 };
+                    Theirs::Parts(vec![Part { offset: 0, size: returned.size, word }])
+                }
+                // Compilers other than Microsoft's give one back in `xmm0`.
+                Convention::Windows if returned.is_wide => Theirs::Parts(words_from(16, 1)),
+                Convention::Windows => {
+                    theirs.words = 1;
+                    Theirs::Behind(0)
+                }
+                Convention::Arm64 => match returned.floats {
+                    Some(floats) => Theirs::Parts(floats_from(floats, FIRST_FLOAT)),
+                    None if returned.is_large() => Theirs::Behind(RESULT_WORD),
+                    None => Theirs::Parts(words_from(returned.size, 0)),
+                },
+            }
+        };
+
+        let mut arguments = Vec::new();
+        for (index, value) in parameters.iter().enumerate() {
+            if index == 0 && matches!(crossing.role(), Role::CallOfPointer) {
+                ours.word();
+                continue;
+            }
+            if value.size == 0 {
+                continue;
+            }
+            let own = if value.is_large() {
+                vec![ours.word()]
+            } else if value.is_float {
+                vec![ours.float()]
+            } else if value.size > 8 {
+                vec![ours.word(), ours.word()]
+            } else {
+                vec![ours.word()]
+            };
+            arguments.push(Argument { value: *value, ours: own, theirs: theirs.take(*value) });
+            if value.starts_slice {
+                let length = Value::word();
+                arguments.push(Argument { value: length, ours: vec![ours.word()], theirs: theirs.take(length) });
+            }
+        }
+        Some(Plan { arguments, returned, result, our_stack: aligned(ours.stack), words: theirs.frame_words() })
+    }
+}
+
+/// What the frame of an adapter has above its lowest part, as offsets from `rsp`.
+#[derive(Drop)]
+struct Places {
+    /// The registers that we were given, or that hold a result.
+    words: u64,
+    floats: u64,
+    result_address: u64,
+    /// Room for each argument's value.
+    values: Vec<u64>,
+    result: u64,
+    size: u64,
+}
+
+impl Places {
+    fn new(lowest: u64, plan: &Plan) -> Option<Places> {
+        let words = aligned(lowest);
+        let floats = words.checked_add(8 * WORD_REGISTERS as u64)?;
+        let result_address = floats + 8 * FLOAT_REGISTERS as u64;
+        let mut end = aligned(result_address + 8);
+        let mut values = Vec::new();
+        for argument in &plan.arguments {
+            values.push(end);
+            end = end.checked_add(aligned(argument.value.size))?;
+        }
+        let result = end;
+        // Four words more for `rbx`, `r12` and `r13`, which keeps the stack's alignment.
+        let size = end.checked_add(aligned(plan.returned.size))?.checked_add(32)?;
+        if size > MAX_TYPE_BYTES || size > i32::MAX as u64 / 2 {
+            return None;
+        }
+        Some(Places { words, floats, result_address, values, result, size })
+    }
+}
+
+/// Our own arguments on the stack lie past `rbp` and the return address.
+const OUR_STACK: i32 = 16;
+
+fn at(base: Register, offset: u64) -> Address {
+    Address { base, offset: offset as i32 }
+}
+
+const OUR_WORDS: [Register; 6] = [Rdi, Rsi, Rdx, Rcx, R8, R9];
+
+fn xmm(index: u8) -> Xmm {
+    match index {
+        0 => Xmm::Xmm0,
+        1 => Xmm::Xmm1,
+        2 => Xmm::Xmm2,
+        3 => Xmm::Xmm3,
+        4 => Xmm::Xmm4,
+        5 => Xmm::Xmm5,
+        6 => Xmm::Xmm6,
+        _ => Xmm::Xmm7,
+    }
+}
+
+fn open(asm: &mut Assembler, places: &Places) {
+    asm.emit(Lea(Rsp, Address { base: Rsp, offset: -8 }));
+    asm.emit(Store(Bits64, at(Rsp, 0), Rbp));
+    asm.emit(Mov(Rbp, Reg(Rsp)));
+    asm.emit(Lea(Rax, Address { base: Rsp, offset: -(places.size as i32) }));
+    asm.emit(Alu(Cmp, Rax, Reg(R15)));
+    asm.refer(JumpIf(Condition::Less), Symbol::Runtime(Runtime::Overflow));
+    asm.emit(Mov(Rsp, Reg(Rax)));
+    asm.emit(Store(Bits64, Address { base: Rbp, offset: -8 }, Rbx));
+    asm.emit(Store(Bits64, Address { base: Rbp, offset: -16 }, R12));
+    asm.emit(Store(Bits64, Address { base: Rbp, offset: -24 }, R13));
+}
+
+fn close(asm: &mut Assembler) {
+    asm.emit(Mov(Rbx, Mem(Address { base: Rbp, offset: -8 })));
+    asm.emit(Mov(R12, Mem(Address { base: Rbp, offset: -16 })));
+    asm.emit(Mov(R13, Mem(Address { base: Rbp, offset: -24 })));
+    asm.emit(Lea(Rsp, Address { base: Rbp, offset: 8 }));
+    asm.emit(Mov(Rbp, Mem(Address { base: Rbp, offset: 0 })));
+    asm.emit(Ret);
+}
+
+/// Copies `size` bytes of at most 8. A narrow number gets all of a word, with its sign or zeros.
+fn load_part(asm: &mut Assembler, from: Address, size: u64) {
+    match size {
+        1 | 2 | 4 => {
+            asm.emit(Mov(Rax, Mem(from)));
+            asm.emit(ZeroExtend(Rax, match size { 1 => Bits8, 2 => Bits16, _ => Bits32 }));
+        }
+        _ => asm.emit(Mov(Rax, Mem(from))),
+    }
+}
+
+/// `rax` as a word that both sides take: some compilers expect a narrow number to be extended.
+fn extend(asm: &mut Assembler, value: Value) {
+    let width = match value.size {
+        _ if value.is_bool => return asm.emit(Alu(And, Rax, Imm(1))),
+        1 => Bits8,
+        2 => Bits16,
+        4 => Bits32,
+        _ => return,
+    };
+    asm.emit(if value.is_signed { SignExtend(Rax, width) } else { ZeroExtend(Rax, width) });
+}
+
+/// Stores exactly `size` bytes of `rax`, which it may change.
+fn store_part(asm: &mut Assembler, to: Address, size: u64) {
+    match size {
+        1 => asm.emit(Store(Bits8, to, Rax)),
+        2 => asm.emit(Store(Bits16, to, Rax)),
+        4 => asm.emit(Store(Bits32, to, Rax)),
+        // The place that a part of an odd size goes to has room for a whole word.
+        _ => asm.emit(Store(Bits64, to, Rax)),
+    }
+}
+
+fn copy(asm: &mut Assembler, size: u64) {
+    asm.emit(Mov(Rdx, Imm(size as i32)));
+    asm.refer(Call, Symbol::Runtime(Runtime::Copy));
+}
+
+/// Rattle calls this, and it calls a C function, or else its own first argument.
+pub fn call(types: &mut Types<'_>, crossing: &Crossing, callee: Option<ItemId>, convention: Convention) -> Option<Code> {
+    let plan = Plan::new(types, crossing, convention)?;
+    let places = Places::new(plan.words.checked_mul(8)?, &plan)?;
+    let mut asm = Assembler::new();
+    open(&mut asm, &places);
+
+    for index in 0..WORD_REGISTERS as usize {
+        asm.emit(Store(Bits64, at(Rsp, places.words + 8 * index as u64), OUR_WORDS[index]));
+    }
+    for index in 0..FLOAT_REGISTERS {
+        asm.emit(FromXmm(Precision::Double, Rax, xmm(index)));
+        asm.emit(Store(Bits64, at(Rsp, places.floats + 8 * index as u64), Rax));
+    }
+    asm.emit(Store(Bits64, at(Rsp, places.result_address), R11));
+
+    let home = |ours: Ours| match ours {
+        Ours::Word(index) => at(Rsp, places.words + 8 * index as u64),
+        Ours::Float(index) => at(Rsp, places.floats + 8 * index as u64),
+        Ours::Stack(offset) => Address { base: Rbp, offset: OUR_STACK + offset as i32 },
+    };
+    for (index, argument) in plan.arguments.iter().enumerate() {
+        let place = places.values[index];
+        if argument.value.is_large() {
+            asm.emit(Mov(Rsi, Mem(home(argument.ours[0]))));
+            asm.emit(Lea(Rdi, at(Rsp, place)));
+            copy(&mut asm, argument.value.size);
+        } else {
+            for (k, word) in argument.ours.iter().enumerate() {
+                asm.emit(Mov(Rax, Mem(home(*word))));
+                if argument.value.size <= 8 {
+                    extend(&mut asm, argument.value);
+                }
+                asm.emit(Store(Bits64, at(Rsp, place + 8 * k as u64), Rax));
+            }
+        }
+        match &argument.theirs {
+            Theirs::Behind(word) => {
+                asm.emit(Lea(Rax, at(Rsp, place)));
+                asm.emit(Store(Bits64, at(Rsp, 8 * word), Rax));
+            }
+            Theirs::Parts(parts) => {
+                for part in parts {
+                    if argument.value.size <= 8 && part.offset == 0 && part.size == argument.value.size {
+                        // It was extended just now.
+                        asm.emit(Mov(Rax, Mem(at(Rsp, place))));
+                    } else {
+                        load_part(&mut asm, at(Rsp, place + part.offset), part.size);
+                    }
+                    asm.emit(Store(Bits64, at(Rsp, 8 * part.word), Rax));
+                }
+            }
+        }
+    }
+    if let Theirs::Behind(word) = plan.result {
+        asm.emit(Lea(Rax, at(Rsp, places.result)));
+        asm.emit(Store(Bits64, at(Rsp, 8 * word), Rax));
+    }
+
+    match callee {
+        Some(id) => asm.refer(LoadAddress(R12), Symbol::Function(id)),
+        None => asm.emit(Mov(R12, Mem(home(Ours::Word(0))))),
+    }
+    asm.emit(Mov(R13, Reg(Rsp)));
+    asm.emit(Mov(Rbx, Imm(plan.words as i32)));
+    asm.refer(Call, call_foreign().symbol());
+
+    if let Theirs::Parts(parts) = &plan.result {
+        for part in parts {
+            asm.emit(Mov(Rax, Mem(at(Rsp, 8 * part.word))));
+            store_part(&mut asm, at(Rsp, places.result + part.offset), part.size);
+        }
+    }
+    give_result(&mut asm, plan.returned, &places);
+    close(&mut asm);
+    asm.finish().ok()
+}
+
+/// Gives Rattle the result, which is in the frame.
+fn give_result(asm: &mut Assembler, returned: Value, places: &Places) {
+    if returned.size == 0 {
+        return;
+    }
+    if returned.size > MAX_RETURNED {
+        asm.emit(Lea(Rsi, at(Rsp, places.result)));
+        asm.emit(Mov(Rdi, Mem(at(Rsp, places.result_address))));
+        copy(asm, returned.size);
+        return asm.emit(Mov(Rax, Mem(at(Rsp, places.result_address))));
+    }
+    if !returned.is_large() {
+        asm.emit(Mov(Rax, Mem(at(Rsp, places.result))));
+        if returned.size <= 8 {
+            extend(asm, returned);
+        } else {
+            asm.emit(Mov(Rdx, Mem(at(Rsp, places.result + 8))));
+        }
+        if returned.is_float {
+            asm.emit(ToXmm(Xmm::Xmm0, Rax));
+        }
+        return;
+    }
+    for index in 0..7 {
+        if returned.size > 8 * index as u64 {
+            asm.emit(Mov(WIDE_RESULT[index], Mem(at(Rsp, places.result + 8 * index as u64))));
+        }
+    }
+}
+
+/// C calls the veneer of this, and it calls a Rattle function. `r10` has C's frame, which also gets the result.
+pub fn body(types: &mut Types<'_>, crossing: &Crossing, convention: Convention) -> Option<Code> {
+    let plan = Plan::new(types, crossing, convention)?;
+    let places = Places::new(plan.our_stack, &plan)?;
+    let mut asm = Assembler::new();
+    open(&mut asm, &places);
+    asm.emit(Mov(R13, Reg(R10)));
+    asm.emit(Mov(R12, Mem(at(R13, 8 * STACK_WORD))));
+    if let Convention::Arm64 = convention {
+        asm.refer(Call, settle().symbol());
+    }
+
+    // Windows' slots, and ARM64's registers, are in the frame, and the rest where C put it.
+    let home = |word: u64| match convention {
+        Convention::Windows if word >= 4 => at(R12, 8 * word),
+        Convention::Arm64 if word >= FIRST_ON_STACK => at(R12, 8 * (word - FIRST_ON_STACK)),
+        // The floats of the first four slots come after the words.
+        _ => at(R13, 8 * word),
+    };
+    for (index, argument) in plan.arguments.iter().enumerate() {
+        let (value, place) = (argument.value, places.values[index]);
+        if let Theirs::Parts(parts) = &argument.theirs {
+            for part in parts {
+                let from = match convention {
+                    Convention::Windows if value.is_float && part.word < 4 => at(R13, 8 * (part.word + 4)),
+                    _ => home(part.word),
+                };
+                asm.emit(Mov(Rax, Mem(from)));
+                store_part(&mut asm, at(Rsp, place + part.offset), part.size);
+            }
+        }
+        // Each word goes where Rattle's register or stack slot is filled from.
+        for (k, ours) in argument.ours.iter().enumerate() {
+            match &argument.theirs {
+                Theirs::Behind(word) if value.is_large() => asm.emit(Mov(Rax, Mem(home(*word)))),
+                Theirs::Behind(word) => {
+                    asm.emit(Mov(Rax, Mem(home(*word))));
+                    asm.emit(Mov(Rax, Mem(at(Rax, 8 * k as u64))));
+                }
+                Theirs::Parts(_) if value.is_large() => asm.emit(Lea(Rax, at(Rsp, place))),
+                Theirs::Parts(_) => {
+                    asm.emit(Mov(Rax, Mem(at(Rsp, place + 8 * k as u64))));
+                    if value.size <= 8 {
+                        extend(&mut asm, value);
+                    }
+                }
+            }
+            if value.starts_slice {
+                asm.emit(Mov(R11, Imm(DANGLING)));
+                asm.emit(Alu(Cmp, Rax, Imm(0)));
+                asm.emit(Cmov(Condition::Equal, Rax, R11));
+            }
+            let to = match *ours {
+                Ours::Word(index) => at(Rsp, places.words + 8 * index as u64),
+                Ours::Float(index) => at(Rsp, places.floats + 8 * index as u64),
+                Ours::Stack(offset) => at(Rsp, offset),
+            };
+            asm.emit(Store(Bits64, to, Rax));
+        }
+    }
+
+    for index in 0..FLOAT_REGISTERS {
+        asm.emit(Mov(Rax, Mem(at(Rsp, places.floats + 8 * index as u64))));
+        asm.emit(ToXmm(xmm(index), Rax));
+    }
+    for index in 0..WORD_REGISTERS as usize {
+        asm.emit(Mov(OUR_WORDS[index], Mem(at(Rsp, places.words + 8 * index as u64))));
+    }
+    if plan.returned.size > MAX_RETURNED {
+        asm.emit(Lea(R11, at(Rsp, places.result)));
+    }
+    asm.refer(Call, Symbol::Function(crossing.function()));
+    keep_result(&mut asm, plan.returned, &places);
+
+    match &plan.result {
+        Theirs::Behind(word) => {
+            asm.emit(Mov(Rdi, Mem(home(*word))));
+            asm.emit(Lea(Rsi, at(Rsp, places.result)));
+            copy(&mut asm, plan.returned.size);
+            // Windows wants the address back.
+            asm.emit(Mov(Rax, Mem(home(*word))));
+            if let Convention::Windows = convention {
+                asm.emit(Store(Bits64, at(R13, 0), Rax));
+            }
+        }
+        Theirs::Parts(parts) => {
+            for part in parts {
+                load_part(&mut asm, at(Rsp, places.result + part.offset), part.size);
+                if plan.returned.size <= 8 && part.size == plan.returned.size {
+                    extend(&mut asm, plan.returned);
+                }
+                asm.emit(Store(Bits64, at(R13, 8 * part.word), Rax));
+            }
+        }
+    }
+    close(&mut asm);
+    asm.finish().ok()
+}
+
+/// Puts what Rattle returned in the frame.
+fn keep_result(asm: &mut Assembler, returned: Value, places: &Places) {
+    if returned.size == 0 || returned.size > MAX_RETURNED {
+        return;
+    }
+    if returned.is_float {
+        asm.emit(FromXmm(Precision::Double, Rax, Xmm::Xmm0));
+    }
+    // The frame has whole words past the end of a result, up to 16 bytes.
+    for index in 0..7 {
+        if returned.size > 8 * index as u64 {
+            asm.emit(Store(Bits64, at(Rsp, places.result + 8 * index as u64), WIDE_RESULT[index]));
+        }
+    }
+}
+
+/// The body for what drops a thread's locals. It takes and gives nothing.
+pub fn thread_end_body(function: ItemId) -> Option<Code> {
+    let mut asm = Assembler::new();
+    asm.emit(Lea(Rsp, Address { base: Rsp, offset: -8 }));
+    asm.refer(Call, settle().symbol());
+    asm.refer(Call, Symbol::Function(function));
+    asm.emit(Lea(Rsp, Address { base: Rsp, offset: 8 }));
+    asm.emit(Ret);
+    asm.finish().ok()
+}

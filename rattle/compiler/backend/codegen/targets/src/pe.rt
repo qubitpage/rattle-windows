@@ -1,0 +1,364 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes an x86-64 Windows executable (PE32+) with the same layout as the ELF one, so that every
+//! address the layout computed stays right. Each section's offset in the file is its address, except
+//! for the imports, which come last in the file but after the thread locals in memory.
+//!
+//! | Section  | Rights        | Holds                                                  |
+//! |----------|---------------|--------------------------------------------------------|
+//! | `.rdata` | Read          | The runtime's list of pointers, and `.rodata`          |
+//! | `.text`  | Read, execute | The code                                               |
+//! | `.data`  | Read, write   | Statics, then zeros for `.bss`, tables, thread locals  |
+//! | `.idata` | Read, write   | The runtime's cell, the import address table, then what describes it |
+//!
+//! The runtime fills in its own pointers, so the image has no base relocations and loads at any
+//! address. The stack's reserve is all committed, so the runtime never needs to probe it.
+//!
+//! No theorem covers this format yet.
+
+use base::Name;
+use link::Rope;
+use link::section::{self, PAGE_BYTES, Section, Sizes};
+use link::layout::Layout;
+use link::parts::Parts;
+use link::{Error, contents, elf, reach};
+use object::{Object, Runtime, Symbol};
+use pool::Pool;
+use object::windows::{WINDOWS_DLLS, WINDOWS_IMPORTS};
+
+const DOS_HEADER_BYTES: u32 = 64;
+
+const COFF_HEADER_BYTES: u32 = 20;
+
+const OPTIONAL_HEADER_BYTES: u16 = 240;
+
+const SECTION_HEADER_BYTES: u32 = 40;
+
+const SECTION_COUNT: u16 = 4;
+
+const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+
+/// An executable that may use addresses above 2 GiB.
+const COFF_CHARACTERISTICS: u16 = 0x0022;
+
+const PE32_PLUS_MAGIC: u16 = 0x020b;
+
+/// The default load address of a 64-bit executable. Windows moves it.
+const IMAGE_BASE: u64 = 0x1_4000_0000;
+
+/// Windows opens no console for a program of this kind.
+const SUBSYSTEM_WINDOWS: u16 = 2;
+const SUBSYSTEM_CONSOLE: u16 = 3;
+
+/// High entropy ASLR, dynamic base, no execution of data, aware of terminal services.
+const DLL_CHARACTERISTICS: u16 = 0x8160;
+
+/// The stack that Windows gives the main thread, and by default its own threads in the process. Rattle's code has
+/// another (see `prestart.S`), and this one is for calls into Windows. All of it is committed, so nothing probes it.
+pub const MAIN_STACK_BYTES: u64 = 1 << 20;
+
+const DIRECTORY_COUNT: u32 = 16;
+
+const DIRECTORY_IMPORT: u32 = 1;
+
+const DIRECTORY_IAT: u32 = 12;
+
+const IMPORT_DESCRIPTOR_BYTES: u64 = 20;
+/// The runtime keeps two words before the import address table: the system-call layer's state and its TLS index.
+/// The runtime keeps one word before the import address table: its TLS index.
+const CELL_BYTES: u64 = 16;
+
+const SCN_CODE: u32 = 0x0000_0020;
+
+const SCN_INITIALIZED_DATA: u32 = 0x0000_0040;
+
+const SCN_EXECUTE: u32 = 0x2000_0000;
+
+const SCN_READ: u32 = 0x4000_0000;
+
+const SCN_WRITE: u32 = 0x8000_0000;
+
+/// The import tables, laid out at the address `base`.
+struct Imports {
+    bytes: Vec<u8>,
+    /// From `base`.
+    descriptors: u64,
+    descriptors_size: u64,
+    table_size: u64,
+}
+
+/// Makes an x86-64 Windows executable that starts at `Runtime::Start`. It has no stubs, so it is at
+/// most 2 GiB. `dlls` are more of them to import from.
+pub fn link_windows(
+    objects: &[Object],
+    has_windows: bool,
+    dlls: &[(String, Vec<Name>)],
+    pool: &Pool,
+) -> Result<Rope, Error> {
+    let layout = Layout::new_in(objects, pool)?;
+    if !reach::is_small(&layout) {
+        return Err(Error::TooLarge);
+    }
+    if !layout.defines(Symbol::Runtime(Runtime::Start)) {
+        return Err(Error::NoStart);
+    }
+    let Parts {
+        pointers,
+        rodata,
+        text,
+        variables,
+    } = Parts::new(objects, &layout, pool)?;
+    reach::check(objects, &layout)?;
+
+    let body = elf::join_sections(
+        layout.sizes(),
+        contents::joined(pointers),
+        contents::joined(rodata),
+        contents::joined(text),
+        contents::joined(variables),
+    );
+    let entry = layout.address(Symbol::Runtime(Runtime::Start));
+    Ok(write(layout.sizes(), entry, has_windows, dlls, body))
+}
+
+/// The whole file. `body` is what `elf::join_sections` made, and `entry` is the start's address.
+fn write(sizes: &Sizes, entry: u64, has_windows: bool, dlls: &[(String, Vec<Name>)], body: Rope) -> Rope {
+    let imports_start = sizes.locals_end();
+    let imports = import_tables(imports_start, dlls);
+    let imports_size = section::in_pages(imports.bytes.len() as u64);
+
+    let mut file = Rope::new();
+    file.push(first_page(sizes, entry, has_windows, &imports, imports_size));
+    file.append(body);
+    let mut tables = imports.bytes;
+    tables.resize(imports_size as usize, 0);
+    file.push(tables);
+    file
+}
+
+fn first_page(sizes: &Sizes, entry: u64, has_windows: bool, imports: &Imports, imports_size: u64) -> Vec<u8> {
+    let rdata = sizes.start(Section::Pointers);
+    let text = sizes.start(Section::Text);
+    let data = sizes.start(Section::Data);
+    let zeros = sizes.start(Section::Bss);
+    let imports_start = sizes.locals_end();
+    let image_end = imports_start + imports_size;
+
+    let mut page = Vec::with_capacity(PAGE_BYTES as usize);
+
+    // The DOS header only says where the PE header is.
+    put_u16(&mut page, 0x5a4d);
+    page.resize(0x3c, 0);
+    put_u32(&mut page, DOS_HEADER_BYTES);
+
+    page.extend_from_slice(b"PE\0\0");
+    put_u16(&mut page, IMAGE_FILE_MACHINE_AMD64);
+    put_u16(&mut page, SECTION_COUNT);
+    put_u32(&mut page, 0); // No time stamp, so that builds are reproducible.
+    put_u32(&mut page, 0);
+    put_u32(&mut page, 0);
+    put_u16(&mut page, OPTIONAL_HEADER_BYTES);
+    put_u16(&mut page, COFF_CHARACTERISTICS);
+
+    let code_size = data - text;
+    let initialized = (text - rdata) + (zeros - data) + imports_size;
+    put_u16(&mut page, PE32_PLUS_MAGIC);
+    page.push(14); // The linker's version, which nothing checks.
+    page.push(0);
+    put_u32(&mut page, code_size as u32);
+    put_u32(&mut page, initialized as u32);
+    put_u32(&mut page, 0);
+    put_u32(&mut page, entry as u32);
+    put_u32(&mut page, text as u32);
+    put_u64(&mut page, IMAGE_BASE);
+    put_u32(&mut page, PAGE_BYTES as u32); // Section alignment.
+    put_u32(&mut page, PAGE_BYTES as u32); // File alignment.
+    put_u16(&mut page, 6); // Windows Vista or later.
+    put_u16(&mut page, 0);
+    put_u16(&mut page, 0); // The image's version.
+    put_u16(&mut page, 0);
+    put_u16(&mut page, 6); // The subsystem's version.
+    put_u16(&mut page, 0);
+    put_u32(&mut page, 0);
+    put_u32(&mut page, image_end as u32);
+    put_u32(&mut page, PAGE_BYTES as u32); // The headers' size.
+    put_u32(&mut page, 0); // No checksum.
+    put_u16(&mut page, if has_windows { SUBSYSTEM_WINDOWS } else { SUBSYSTEM_CONSOLE });
+    put_u16(&mut page, DLL_CHARACTERISTICS);
+    put_u64(&mut page, MAIN_STACK_BYTES); // The stack's reserve and commit are the same.
+    put_u64(&mut page, MAIN_STACK_BYTES);
+    put_u64(&mut page, 1 << 20); // The heap, which the runtime doesn't use.
+    put_u64(&mut page, PAGE_BYTES);
+    put_u32(&mut page, 0);
+    put_u32(&mut page, DIRECTORY_COUNT);
+
+    let mut directory: u32 = 0;
+    while directory < DIRECTORY_COUNT {
+        if directory == DIRECTORY_IMPORT {
+            put_u32(&mut page, (imports_start + imports.descriptors) as u32);
+            put_u32(&mut page, imports.descriptors_size as u32);
+        } else if directory == DIRECTORY_IAT {
+            put_u32(&mut page, (imports_start + CELL_BYTES) as u32);
+            put_u32(&mut page, imports.table_size as u32);
+        } else {
+            put_u32(&mut page, 0);
+            put_u32(&mut page, 0);
+        }
+        directory += 1;
+    }
+
+    // The file has the headers' page and the body at their addresses, then the imports.
+    section_header(&mut page, b".rdata\0\0", rdata, text - rdata, text - rdata, rdata, SCN_INITIALIZED_DATA | SCN_READ);
+    section_header(&mut page, b".text\0\0\0", text, code_size, code_size, text, SCN_CODE | SCN_EXECUTE | SCN_READ);
+    section_header(
+        &mut page,
+        b".data\0\0\0",
+        data,
+        imports_start - data,
+        zeros - data,
+        data,
+        SCN_INITIALIZED_DATA | SCN_READ | SCN_WRITE,
+    );
+    section_header(
+        &mut page,
+        b".idata\0\0",
+        imports_start,
+        imports_size,
+        imports_size,
+        zeros,
+        SCN_INITIALIZED_DATA | SCN_READ | SCN_WRITE,
+    );
+
+    page.resize(PAGE_BYTES as usize, 0);
+    page
+}
+
+fn section_header(
+    out: &mut Vec<u8>,
+    name: &[u8; 8],
+    address: u64,
+    size: u64,
+    file_size: u64,
+    file_offset: u64,
+    characteristics: u32,
+) {
+    out.extend_from_slice(name);
+    put_u32(out, size as u32);
+    put_u32(out, address as u32);
+    put_u32(out, file_size as u32);
+    put_u32(out, file_offset as u32);
+    put_u32(out, 0); // No relocations or line numbers.
+    put_u32(out, 0);
+    put_u16(out, 0);
+    put_u16(out, 0);
+    put_u32(out, characteristics);
+}
+
+/// The first slot after those of the runtime's own functions, and each DLL's run ends with a null.
+pub fn first_own_slot() -> u64 {
+    (WINDOWS_IMPORTS.len() + WINDOWS_DLLS.len()) as u64
+}
+
+/// The runtime's cell, the import address table, then the descriptors, the lookup tables, the names
+/// of the functions and those of the DLLs. Until the loader fills it in, the address table is a copy
+/// of the lookup tables.
+fn import_tables(base: u64, own: &[(String, Vec<Name>)]) -> Imports {
+    let mut dlls: Vec<&str> = WINDOWS_DLLS.to_vec();
+    let mut imports: Vec<(usize, &str)> = Vec::new();
+    for import in WINDOWS_IMPORTS {
+        imports.push((import.0 as usize, import.1));
+    }
+    for (dll, functions) in own {
+        for name in functions {
+            imports.push((dlls.len(), name.as_str()));
+        }
+        dlls.push(dll.as_str());
+    }
+    let entries = (imports.len() + dlls.len()) as u64;
+    let table_size = 8 * entries;
+    let table = CELL_BYTES;
+    let descriptors = table + table_size;
+    let descriptors_size = IMPORT_DESCRIPTOR_BYTES * (dlls.len() as u64 + 1);
+    let lookups = descriptors + descriptors_size;
+    let names = lookups + table_size;
+
+    // Each function's name has a two-byte hint, the name and a null, padded to an even size.
+    let mut name_bytes: Vec<u8> = Vec::new();
+    let mut name_offsets: Vec<u64> = Vec::new();
+    for import in &imports {
+        name_offsets.push(names + name_bytes.len() as u64);
+        put_u16(&mut name_bytes, 0);
+        name_bytes.extend_from_slice(import.1.as_bytes());
+        name_bytes.push(0);
+        if name_bytes.len() % 2 == 1 {
+            name_bytes.push(0);
+        }
+    }
+    let mut dll_offsets: Vec<u64> = Vec::new();
+    for dll in &dlls {
+        dll_offsets.push(names + name_bytes.len() as u64);
+        name_bytes.extend_from_slice(dll.as_bytes());
+        name_bytes.push(0);
+    }
+
+    // The lookup table, which the address table copies. Each DLL's run ends with a null.
+    let mut lookup: Vec<u8> = Vec::new();
+    let mut firsts: Vec<u64> = Vec::new();
+    let mut dll = usize::MAX;
+    let mut at: usize = 0;
+    for import in &imports {
+        if import.0 != dll {
+            if dll != usize::MAX {
+                put_u64(&mut lookup, 0);
+            }
+            firsts.push(lookup.len() as u64);
+            dll = import.0;
+        }
+        let offset = match name_offsets.get(at) {
+            Some(offset) => *offset,
+            None => 0,
+        };
+        put_u64(&mut lookup, base + offset);
+        at += 1;
+    }
+    put_u64(&mut lookup, 0);
+
+    let mut bytes: Vec<u8> = vec![0; CELL_BYTES as usize];
+    bytes.extend_from_slice(&lookup);
+    let mut index: usize = 0;
+    for first in &firsts {
+        put_u32(&mut bytes, (base + lookups + *first) as u32);
+        put_u32(&mut bytes, 0);
+        put_u32(&mut bytes, 0);
+        let name = match dll_offsets.get(index) {
+            Some(offset) => *offset,
+            None => 0,
+        };
+        put_u32(&mut bytes, (base + name) as u32);
+        put_u32(&mut bytes, (base + table + *first) as u32);
+        index += 1;
+    }
+    bytes.resize((lookups) as usize, 0);
+    bytes.extend_from_slice(&lookup);
+    bytes.extend_from_slice(&name_bytes);
+
+    Imports {
+        bytes,
+        descriptors,
+        descriptors_size,
+        table_size,
+    }
+}
+
+fn put_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}

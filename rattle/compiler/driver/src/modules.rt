@@ -329,8 +329,9 @@ impl Session {
     }
 
     /// And here. Linux is the default.
-    pub fn set_target_os(&mut self, os: TargetOs) {
+    pub fn set_target_os(&mut self, os: TargetOs, checks_targets: bool) {
         self.configuration.target_os = os;
+        self.configuration.checks_targets = checks_targets;
     }
 
     /// And here.

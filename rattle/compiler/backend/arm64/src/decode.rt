@@ -1,14 +1,15 @@
 // Copyright 2026 Qubitpage
 // SPDX-License-Identifier: Apache-2.0
 
-//! The x86-64 instructions that the compiler's baseline and quick generators and its runtime write, from their bytes.
+//! The x86-64 instructions that the compiler's generators and its runtime write, from their bytes. Of the optimizing one,
+//! these are what it writes when it keeps to vectors of 128 bits.
 
 /// An x86 register's number, 0 to 15, or an xmm's.
 pub type Reg = u8;
 
 pub const NONE: Reg = 255;
 
-/// `base + (index << scale) + offset`, where the index may be `NONE`.
+/// `base + (index << scale) + offset`, where either register may be `NONE`.
 #[derive(Clone, Copy)]
 pub struct Address {
     pub base: Reg,
@@ -39,30 +40,48 @@ pub enum Inst {
     StoreNumber(u8, Address, i64),
     ZeroExtend(u8, Reg, Reg),
     SignExtend(u8, Reg, Reg),
+    /// To 4 bytes.
+    SignExtendLow(u8, Reg, Reg),
+    LoadSignedLow(u8, Reg, Address),
     /// add 0, or 1, adc 2, sbb 3, and 4, sub 5, xor 6, cmp 7.
     Alu(u8, u8, Reg, Operand),
     /// The same with its result in memory.
     AluTo(u8, u8, Address, Operand),
     /// Adds to `rax`, the distance into a table of jumps of 5 bytes, the table's address. Here they have 4.
     AddEntry(Reg),
-    Test(u8, Reg, Reg),
+    Test(u8, Operand, Operand),
+    /// not 2, neg 3, inc 0, dec 1.
+    One(u8, u8, Operand),
     Imul(u8, Reg, Operand),
     ImulBy(u8, Reg, Operand, i64),
-    Cqo,
+    Cqo(u8),
     /// On `rdx` and `rax`: mul 4, imul 5, div 6, idiv 7.
     Wide(u8, u8, Operand),
     /// rol 0, shl 4, shr 5, sar 7, by cl.
-    Shift(u8, u8, Reg),
-    ShiftBy(u8, u8, Reg, u8),
+    Shift(u8, u8, Operand),
+    ShiftBy(u8, u8, Operand, u8),
     /// The same three, of an operand by a register, with no flags.
     ShiftOf(u8, u8, Reg, Operand, Reg),
     /// To the right, with no flags.
-    Rotate(Reg, u8),
+    Rotate(u8, Reg, Operand, u8),
     SwapBytes(u8, Reg),
-    Set(u8, Reg),
-    Cmov(u8, Reg, Operand),
+    Set(u8, Operand),
+    Cmov(u8, u8, Reg, Operand),
     /// popcnt 0, lzcnt 1, tzcnt 2.
     Bits(u8, u8, Reg, Operand),
+    /// The result, what is taken without these bits, and the bits.
+    AndNot(u8, Reg, Operand, Reg),
+    /// Its lowest bit (3), or all but that (1).
+    Lowest(u8, u8, Reg, Operand),
+    /// Spreads low bits to where a mask has ones (false), or gathers them (true): the result, the bits and the mask.
+    ByMask(bool, u8, Reg, Reg, Operand),
+    /// The high and the low half of the product of `rdx` and an operand, with no flags.
+    WideTo(u8, Reg, Reg, Operand),
+    /// Puts a bit in the carry, and then leaves it (0), sets it (1) or flips it (2).
+    Bit(u8, u8, Reg, Reg),
+    Prefetch,
+    /// Of the runtime's few of its own, which go to the routine for them.
+    SystemCall,
     Swap(u8, Address, Reg),
     Exchange(Reg, Reg),
     LockedAdd(u8, Address, Reg),
@@ -78,18 +97,21 @@ pub enum Inst {
     /// add 0, sub 1, mul 2, div 3, sqrt 4: whether on doubles, the result, the left and the right operand.
     Float(u8, bool, Reg, Reg, Operand),
     /// To even 0, down 1, up 2, toward zero 3.
-    Round(u8, bool, Reg, Reg),
+    Round(u8, bool, Reg, Reg, Operand),
     MulAdd(bool, Reg, Reg, Operand),
     MulAddLanes(bool, Reg, Reg, Operand),
     Compare(bool, Reg, Operand),
-    IntToFloat(bool, Reg, Operand),
-    FloatToInt(bool, Reg, Operand),
+    /// Whether it is a double, the integer's width, the result, the register that gives its other lanes, and the operand.
+    IntToFloat(bool, u8, Reg, Reg, Operand),
+    FloatToInt(bool, u8, Reg, Operand),
     /// Whether the result is a double.
-    FloatToFloat(bool, Reg, Operand),
+    FloatToFloat(bool, Reg, Reg, Operand),
 
     /// An operation on 16 bytes by its prefix (none 0, 66 1, F3 2, F2 3), its opcode, whether its lanes have 8 bytes where
     /// the opcode doesn't say, the result, both operands, and the number at its end.
-    Lanes(u8, u16, bool, Reg, Reg, Reg, u8),
+    Lanes(u8, u16, bool, Reg, Reg, Operand, u8),
+    /// Each byte from the third where the first, which gets the result, has its top bit set, or else from the second.
+    Blend(Reg, Reg, Operand),
     /// srl 2, sra 4, sll 6.
     ShiftLanes(u8, u8, Reg, Reg, u8),
     Shuffle(Reg, Reg, u8),
@@ -97,11 +119,15 @@ pub enum Inst {
     /// Repeats what is at this distance.
     SpreadNear(u8, Reg, i32),
 
-    /// 32 bytes of `ymm15`, which only the baseline generator uses, and with no `xmm15`.
-    LoadWide(Address),
-    StoreWide(Address),
+    /// 32 bytes. The upper half counts in `ymm15` alone, with which the baseline generator copies and compares. When the
+    /// optimizing one keeps to 128 bits, the functions that it moves 32 bytes in never read an upper half, but for `SignsWide`.
+    LoadWide(Reg, Address),
+    StoreWide(Address, Reg),
     EqualWide(Address),
-    SignsWide(Reg),
+    /// Joins two registers as the halves of the first, for the `SignsWide` that comes next.
+    Join(Reg, Reg, Reg),
+    /// The top bits of the lanes of this many bytes.
+    SignsWide(u8, Reg, Reg),
     SpreadWide(Reg),
     ClearHighHalves,
 
@@ -117,6 +143,8 @@ pub enum Inst {
     CallBy(Reg),
     CallIn(Address),
     JumpBy(Reg),
+    /// The address 16 bytes before the constants that follow the code.
+    LoadPool(Reg),
     Ret,
     Illegal,
     Trap,
@@ -144,6 +172,10 @@ impl<'a> Input<'a> {
         Some(self.byte()? as i8 as i64)
     }
 
+    fn short(&mut self) -> Option<i64> {
+        Some((self.byte()? as u16 | (self.byte()? as u16) << 8) as i16 as i64)
+    }
+
     fn number(&mut self) -> Option<i64> {
         Some(self.word()? as i32 as i64)
     }
@@ -154,8 +186,6 @@ enum Place {
     Mem(Address),
     /// By `rip`.
     Near(i32),
-    /// A register and a number, with no base.
-    Alone(Reg, i32),
 }
 
 /// The register field and the operand of a ModRM byte. `high` has REX's R, X and B bits.
@@ -173,7 +203,7 @@ fn operands(input: &mut Input<'_>, high: u8) -> Option<(Reg, Place)> {
         let it = (sib >> 3 & 7) + (high >> 1 & 1) * 8;
         if mode == 0 && sib & 7 == 5 {
             let n = input.word()? as i32;
-            return if sib >> 6 == 0 && it != 4 { Some((reg, Place::Alone(it, n))) } else { None };
+            return if it != 4 { Some((reg, Place::Mem(Address { base: NONE, index: it, scale: sib >> 6, offset: n }))) } else { None };
         }
         if it != 4 {
             index = it;
@@ -257,7 +287,7 @@ fn one(input: &mut Input<'_>) -> Option<Inst> {
     }
     let (high, w) = (s.high, if s.is_long { 8 } else { 4 });
     let width = if s.is_long { 8 } else if s.prefix == 0x66 { 2 } else { 4 };
-    if s.prefix == 0x66 && b != 0x89 && b != 0x87 {
+    if s.prefix == 0x66 && !matches!(b, 0x01..=0x3b | 0x81 | 0x83 | 0x85 | 0x87 | 0x89 | 0xc7 | 0xf7 | 0xff) {
         return None;
     }
     // Without REX, 4 to 7 would be ah to bh.
@@ -285,7 +315,7 @@ fn one(input: &mut Input<'_>) -> Option<Inst> {
             }
             match place {
                 Place::Mem(a) if b == 0xc6 => Some(Inst::StoreNumber(1, a, input.small()?)),
-                Place::Mem(a) => Some(Inst::StoreNumber(w, a, input.number()?)),
+                Place::Mem(a) => Some(Inst::StoreNumber(width, a, if width == 2 { input.short()? } else { input.number()? })),
                 Place::Reg(r) if b == 0xc7 && s.is_long => Some(Inst::Mov(8, r, Operand::Imm(input.number()?))),
                 _ => None,
             }
@@ -301,9 +331,9 @@ fn one(input: &mut Input<'_>) -> Option<Inst> {
         0x8d => {
             let (r, place) = operands(input, high)?;
             match place {
+                Place::Mem(Address { base: NONE, index, scale: 0, offset }) if index == r && s.is_long => Some(Inst::AddWide(r, offset)),
                 Place::Mem(a) => Some(Inst::Lea(w, r, a)),
                 Place::Near(n) if s.is_long => Some(Inst::LoadAddress(r, n)),
-                Place::Alone(i, n) if i == r && s.is_long => Some(Inst::AddWide(r, n)),
                 _ => None,
             }
         }
@@ -315,19 +345,30 @@ fn one(input: &mut Input<'_>) -> Option<Inst> {
         }
         0x50..=0x57 => Some(Inst::Push((b & 7) + (high & 1) * 8)),
         0x58..=0x5f => Some(Inst::Pop((b & 7) + (high & 1) * 8)),
-        0x03 | 0x0b | 0x13 | 0x1b | 0x23 | 0x2b | 0x33 | 0x3b => {
+        0x00..=0x3b if b & 7 < 4 => {
             let (r, place) = operands(input, high)?;
-            Some(Inst::Alu(b >> 3, w, r, from_place(place)?))
-        }
-        0x39 => {
-            let (r, place) = operands(input, high)?;
-            Some(Inst::Alu(7, w, in_register(place)?, Operand::Reg(r)))
+            let w = if b & 1 == 0 { 1 } else { width };
+            let there = from_place(place)?;
+            if w == 1 && !(names_low(r) && low_operand(&there, s.has_rex)) {
+                return None;
+            }
+            // The second form has its result in the register, and the first in the other operand.
+            match there {
+                _ if b & 2 != 0 => Some(Inst::Alu(b >> 3, w, r, there)),
+                Operand::Reg(to) => Some(Inst::Alu(b >> 3, w, to, Operand::Reg(r))),
+                Operand::Mem(a) => Some(Inst::AluTo(b >> 3, w, a, Operand::Reg(r))),
+                Operand::Imm(_) => None,
+            }
         }
         0x80 | 0x81 | 0x83 => {
             let (op, place) = operands(input, high & 3)?;
-            let w = if b == 0x80 { 1 } else { w };
+            let w = if b == 0x80 { 1 } else { width };
             let to = from_place(place)?;
-            let n = Operand::Imm(if b == 0x81 { input.number()? } else { input.small()? });
+            let n = Operand::Imm(match b {
+                0x81 if w == 2 => input.short()?,
+                0x81 => input.number()?,
+                _ => input.small()?,
+            });
             match to {
                 Operand::Reg(r) if b != 0x80 || names_low(r) => Some(Inst::Alu(op, w, r, n)),
                 Operand::Mem(a) => Some(Inst::AluTo(op, w, a, n)),
@@ -336,36 +377,57 @@ fn one(input: &mut Input<'_>) -> Option<Inst> {
         }
         0x84 | 0x85 => {
             let (r, place) = operands(input, high)?;
-            let other = in_register(place)?;
-            if b == 0x84 && !(names_low(r) && names_low(other)) {
+            let other = from_place(place)?;
+            if b == 0x84 && !(names_low(r) && low_operand(&other, s.has_rex)) {
                 return None;
             }
-            Some(Inst::Test(if b == 0x84 { 1 } else { w }, r, other))
+            Some(Inst::Test(if b == 0x84 { 1 } else { width }, other, Operand::Reg(r)))
         }
         0x69 | 0x6b => {
             let (r, place) = operands(input, high)?;
             let from = from_place(place)?;
             Some(Inst::ImulBy(w, r, from, if b == 0x6b { input.small()? } else { input.number()? }))
         }
-        0x99 if s.is_long => Some(Inst::Cqo),
-        0xf7 => {
+        0x99 => Some(Inst::Cqo(w)),
+        0xf6 | 0xf7 => {
             let (op, place) = operands(input, high & 3)?;
-            if op < 4 { None } else { Some(Inst::Wide(op, w, from_place(place)?)) }
+            let w = if b == 0xf6 { 1 } else { width };
+            let there = from_place(place)?;
+            if w == 1 && !low_operand(&there, s.has_rex) {
+                return None;
+            }
+            match op {
+                0 => {
+                    let n = match w { 1 => input.small()?, 2 => input.short()?, _ => input.number()? };
+                    Some(Inst::Test(w, there, Operand::Imm(n)))
+                }
+                2 | 3 => Some(Inst::One(op, w, there)),
+                4..=7 if w >= 4 => Some(Inst::Wide(op, w, there)),
+                _ => None,
+            }
         }
         0xd3 | 0xc1 => {
-            let (op, place) = operands(input, high & 1)?;
-            let r = in_register(place)?;
+            let (op, place) = operands(input, high & 3)?;
+            let to = from_place(place)?;
             if op != 4 && op != 5 && op != 7 && op != 0 {
                 return None;
             }
-            if b == 0xd3 { Some(Inst::Shift(op, w, r)) } else { Some(Inst::ShiftBy(op, w, r, input.byte()? & (w * 8 - 1))) }
+            if b == 0xd3 { Some(Inst::Shift(op, w, to)) } else { Some(Inst::ShiftBy(op, w, to, input.byte()? & (w * 8 - 1))) }
         }
         0x63 if s.is_long => {
             let (r, place) = operands(input, high)?;
             extension(4, r, place)
         }
-        0xff => {
+        0xfe | 0xff => {
             let (op, place) = operands(input, high & 3)?;
+            if op < 2 {
+                let there = from_place(place)?;
+                let is_low = b == 0xfe;
+                return if is_low && !low_operand(&there, s.has_rex) { None } else { Some(Inst::One(op, if is_low { 1 } else { width }, there)) };
+            }
+            if b == 0xfe || s.prefix != 0 {
+                return None;
+            }
             match (op, place) {
                 (2, Place::Reg(r)) => Some(Inst::CallBy(r)),
                 (2, Place::Mem(a)) => Some(Inst::CallIn(a)),
@@ -379,6 +441,19 @@ fn one(input: &mut Input<'_>) -> Option<Inst> {
         0xe8 => Some(Inst::Call(input.word()? as i32)),
         0xc3 => Some(Inst::Ret),
         0xcc => Some(Inst::Trap),
+        _ => None,
+    }
+}
+
+/// Whether an operand of one byte isn't ah to bh.
+fn low_operand(it: &Operand, has_rex: bool) -> bool {
+    if let Operand::Reg(r) = it { *r < 4 || *r > 7 || has_rex } else { true }
+}
+
+fn narrow_extension(width: u8, r: Reg, place: Place) -> Option<Inst> {
+    match place {
+        Place::Reg(from) => Some(Inst::SignExtendLow(width, r, from)),
+        Place::Mem(a) => Some(Inst::LoadSignedLow(width, r, a)),
         _ => None,
     }
 }
@@ -423,27 +498,35 @@ fn two_bytes(input: &mut Input<'_>, s: Start) -> Option<Inst> {
             let (x, place) = operands(input, high)?;
             let y = in_register(place)?;
             let how = input.byte()?;
-            // 8 says not to report that the result is inexact.
-            if (op == 0x0a || op == 0x0b) && how & 4 == 0 { Some(Inst::Round(how & 3, op == 0x0b, x, y)) } else { None }
+            rounding_or_lanes(op, x, x, Operand::Reg(y), how)
         }
+        0x38 if prefix == 0x66 => {
+            let op = input.byte()?;
+            let (x, place) = operands(input, high)?;
+            Some(Inst::Lanes(1, 0x3800 | op as u16, false, x, x, Operand::Reg(in_register(place)?), 0))
+        }
+        0x05 if prefix == 0 => Some(Inst::SystemCall),
         _ => {
             let (r, place) = operands(input, high)?;
             match b {
                 0x90..=0x9f if prefix == 0 => {
-                    let r = in_register(place)?;
-                    if r < 4 || s.has_rex { Some(Inst::Set(b & 15, r)) } else { None }
+                    let to = from_place(place)?;
+                    if low_operand(&to, s.has_rex) { Some(Inst::Set(b & 15, to)) } else { None }
                 }
-                0x40..=0x4f if prefix == 0 && s.is_long => Some(Inst::Cmov(b & 15, r, from_place(place)?)),
+                0x40..=0x4f if prefix == 0 => Some(Inst::Cmov(b & 15, w, r, from_place(place)?)),
                 0xaf if prefix == 0 => Some(Inst::Imul(w, r, from_place(place)?)),
                 0xb6 | 0xb7 if prefix == 0 => {
                     let width = b - 0xb5;
                     match place {
-                        Place::Reg(from) if width == 2 || from < 4 || s.has_rex => Some(Inst::ZeroExtend(width, r, from)),
+                        Place::Reg(from) if width == 2 || from < 4 || from > 7 || s.has_rex => Some(Inst::ZeroExtend(width, r, from)),
                         Place::Mem(a) => Some(Inst::Load(width, r, a)),
                         _ => None,
                     }
                 }
                 0xbe | 0xbf if prefix == 0 && s.is_long => extension(b - 0xbd, r, place),
+                0xbe | 0xbf if prefix == 0 && (b == 0xbf || s.has_rex || !matches!(place, Place::Reg(4..=7))) => narrow_extension(b - 0xbd, r, place),
+                0xa3 | 0xab | 0xbb if prefix == 0 => Some(Inst::Bit(match b { 0xa3 => 0, 0xab => 1, _ => 2 }, w, in_register(place)?, r)),
+                0x18 if prefix == 0 && r == 1 => Some(Inst::Prefetch),
                 0xb8 | 0xbc | 0xbd if prefix == 0xf3 => {
                     Some(Inst::Bits(match b { 0xb8 => 0, 0xbd => 1, _ => 2 }, w, r, from_place(place)?))
                 }
@@ -454,19 +537,37 @@ fn two_bytes(input: &mut Input<'_>, s: Start) -> Option<Inst> {
                 0x10 if prefix == 0 => Some(Inst::LoadFloat(16, r, in_memory(place)?)),
                 0x11 if prefix == 0 => Some(Inst::StoreFloat(16, in_memory(place)?, r)),
                 0x28 if prefix == 0 => Some(Inst::MoveVector(r, in_register(place)?)),
-                0x57 if prefix == 0 => Some(Inst::Lanes(0, 0x0f57, false, r, r, in_register(place)?, 0)),
                 0x58 | 0x5c | 0x59 | 0x5e | 0x51 if is_float => Some(Inst::Float(float_operator(b), is_double, r, r, from_place(place)?)),
                 // From a double (F2) to a single, or the other way.
-                0x5a if is_float => Some(Inst::FloatToFloat(!is_double, r, from_place(place)?)),
+                0x5a if is_float => Some(Inst::FloatToFloat(!is_double, r, r, from_place(place)?)),
                 0x2e if prefix == 0 || prefix == 0x66 => Some(Inst::Compare(prefix == 0x66, r, from_place(place)?)),
-                0x2a if is_float && s.is_long => Some(Inst::IntToFloat(is_double, r, from_place(place)?)),
-                0x2c if is_float && s.is_long => Some(Inst::FloatToInt(is_double, r, from_place(place)?)),
+                0x2a if is_float => Some(Inst::IntToFloat(is_double, w, r, r, from_place(place)?)),
+                0x2c if is_float => Some(Inst::FloatToInt(is_double, w, r, from_place(place)?)),
                 0x70 if prefix == 0x66 => Some(Inst::Shuffle(r, in_register(place)?, input.byte()?)),
                 0xd7 if prefix == 0x66 => Some(Inst::Signs(1, r, in_register(place)?)),
                 0x50 if prefix == 0 || prefix == 0x66 => Some(Inst::Signs(if prefix == 0 { 4 } else { 8 }, r, in_register(place)?)),
-                _ => None,
+                0x71..=0x73 if prefix == 0x66 && (r == 2 || r == 4 || r == 6) => {
+                    let to = in_register(place)?;
+                    Some(Inst::ShiftLanes(r, 2 << (b - 0x71), to, to, input.byte()?))
+                }
+                // The other operations on lanes, whose result goes in the first operand.
+                _ => {
+                    let kind = match prefix { 0 => 0, 0x66 => 1, 0xf3 => 2, _ => 3 };
+                    let right = in_register(place)?;
+                    let number = if b == 0xc2 { input.byte()? } else { 0 };
+                    Some(Inst::Lanes(kind, 0x0f00 | b as u16, false, r, r, Operand::Reg(right), number))
+                }
             }
         }
+    }
+}
+
+fn rounding_or_lanes(op: u8, d: Reg, left: Reg, from: Operand, number: u8) -> Option<Inst> {
+    match op {
+        // 8 says not to report that the result is inexact.
+        0x0a | 0x0b if number & 4 == 0 => Some(Inst::Round(number & 3, op == 0x0b, d, left, from)),
+        0x0a | 0x0b => None,
+        _ => Some(Inst::Lanes(1, 0x3a00 | op as u16, false, d, left, from, number)),
     }
 }
 
@@ -503,23 +604,59 @@ fn vex(input: &mut Input<'_>, first: u8) -> Option<Inst> {
     let (r, place) = operands(input, high)?;
     if is_wide {
         return match (map, kind, op) {
-            (1, 0, 0x10) if r == 15 => Some(Inst::LoadWide(in_memory(place)?)),
-            (1, 0, 0x11) if r == 15 => Some(Inst::StoreWide(in_memory(place)?)),
+            (1, 0, 0x10) => Some(Inst::LoadWide(r, in_memory(place)?)),
+            (1, 0, 0x11) => Some(Inst::StoreWide(in_memory(place)?, r)),
+            (1, 0, 0x28) => Some(Inst::MoveVector(r, in_register(place)?)),
             (2, 1, 0x29) if r == 15 && left == 15 => Some(Inst::EqualWide(in_memory(place)?)),
-            (1, 1, 0x50) if in_register_is(&place, 15) => Some(Inst::SignsWide(r)),
-            (2, 1, 0x59) if r == 15 => Some(Inst::SpreadWide(in_register(place)?)),
+            (1, 1, 0xd7) => Some(Inst::SignsWide(1, r, in_register(place)?)),
+            (1, 0 | 1, 0x50) => Some(Inst::SignsWide(if kind == 0 { 4 } else { 8 }, r, in_register(place)?)),
+            (3, 1, 0x38) => {
+                let high = in_register(place)?;
+                if input.byte()? == 1 { Some(Inst::Join(r, left, high)) } else { None }
+            }
+            (2, 1, 0x59) if r == 15 && matches!(place, Place::Reg(_)) => Some(Inst::SpreadWide(in_register(place)?)),
+            (2, 1, 0x58 | 0x59 | 0x78 | 0x79) => Some(Inst::Lanes(1, 0x3800 | op as u16, false, r, r, Operand::Mem(in_memory(place)?), 0)),
             _ => None,
         };
     }
     let w = if is_long { 8 } else { 4 };
     match (map, kind, op) {
-        (3, 3, 0xf0) if is_long && in_register_is(&place, r) => Some(Inst::Rotate(r, input.byte()? & 63)),
+        (3, 3, 0xf0) => {
+            let from = from_place(place)?;
+            Some(Inst::Rotate(w, r, from, input.byte()? & (w * 8 - 1)))
+        }
+        (2, 0, 0xf2) => Some(Inst::AndNot(w, r, from_place(place)?, left)),
+        (2, 0, 0xf3) if r == 1 || r == 3 => Some(Inst::Lowest(r, w, left, from_place(place)?)),
+        (2, 2 | 3, 0xf5) => Some(Inst::ByMask(kind == 2, w, r, left, from_place(place)?)),
+        (2, 3, 0xf6) => Some(Inst::WideTo(w, r, left, from_place(place)?)),
         (2, 1..=3, 0xf7) => Some(Inst::ShiftOf(match kind { 1 => 4, 2 => 7, _ => 5 }, w, r, from_place(place)?, left)),
         // vfmadd231 sum, x, y
         (2, 1, 0xb9) => Some(Inst::MulAdd(is_long, r, left, from_place(place)?)),
         (2, 1, 0xb8) => Some(Inst::MulAddLanes(is_long, r, left, from_place(place)?)),
-        (1, 2..=3, 0x58 | 0x59 | 0x5c | 0x5e) => Some(Inst::Float(float_operator(op), kind == 3, r, left, from_place(place)?)),
-        (2, 1, 0x58 | 0x59) if !matches!(place, Place::Reg(_)) => match place {
+        (3, 1, 0x4c) => {
+            let from = from_place(place)?;
+            // Its last byte names the register that says which.
+            if input.byte()? == r << 4 { Some(Inst::Blend(r, left, from)) } else { None }
+        }
+        (1, 2..=3, 0x58 | 0x59 | 0x5c | 0x5e | 0x51) => Some(Inst::Float(float_operator(op), kind == 3, r, left, from_place(place)?)),
+        (1, 2..=3, 0x10) => Some(Inst::LoadFloat(if kind == 3 { 8 } else { 4 }, r, in_memory(place)?)),
+        (1, 2..=3, 0x11) => Some(Inst::StoreFloat(if kind == 3 { 8 } else { 4 }, in_memory(place)?, r)),
+        (1, 0, 0x10) => Some(Inst::LoadFloat(16, r, in_memory(place)?)),
+        (1, 0, 0x11) => Some(Inst::StoreFloat(16, in_memory(place)?, r)),
+        (1, 0, 0x28) => Some(Inst::MoveVector(r, in_register(place)?)),
+        (1, 0 | 1, 0x2e) => Some(Inst::Compare(kind == 1, r, from_place(place)?)),
+        (1, 2..=3, 0x2a) => Some(Inst::IntToFloat(kind == 3, w, r, left, from_place(place)?)),
+        (1, 2..=3, 0x2c) => Some(Inst::FloatToInt(kind == 3, w, r, from_place(place)?)),
+        (1, 2..=3, 0x5a) => Some(Inst::FloatToFloat(kind == 2, r, left, from_place(place)?)),
+        (1, 1, 0x6e) => Some(Inst::ToXmm(w, r, in_register(place)?)),
+        (1, 1, 0x7e) => Some(Inst::FromXmm(w, in_register(place)?, r)),
+        (1, 1, 0x70) => {
+            let from = in_register(place)?;
+            Some(Inst::Shuffle(r, from, input.byte()?))
+        }
+        (1, 1, 0xd7) => Some(Inst::Signs(1, r, in_register(place)?)),
+        (1, 0 | 1, 0x50) => Some(Inst::Signs(if kind == 0 { 4 } else { 8 }, r, in_register(place)?)),
+        (2, 1, 0x58 | 0x59) if matches!(place, Place::Near(_)) => match place {
             Place::Near(n) => Some(Inst::SpreadNear(if op == 0x59 { 8 } else { 4 }, r, n)),
             _ => None,
         },
@@ -527,16 +664,15 @@ fn vex(input: &mut Input<'_>, first: u8) -> Option<Inst> {
             let from = in_register(place)?;
             Some(Inst::ShiftLanes(r, 2 << (op - 0x71), left, from, input.byte()?))
         }
+        (3, 1, _) => {
+            let from = from_place(place)?;
+            rounding_or_lanes(op, r, left, from, input.byte()?)
+        }
         _ => {
-            let right = in_register(place)?;
-            let opcode = op as u16 | match map { 1 => 0x0f00, 2 => 0x3800, 3 => 0x3a00, _ => return None };
-            let has_number = map == 3 || opcode == 0x0fc2;
-            let number = if has_number { input.byte()? } else { 0 };
+            let right = from_place(place)?;
+            let opcode = op as u16 | match map { 1 => 0x0f00, 2 => 0x3800, _ => return None };
+            let number = if opcode == 0x0fc2 { input.byte()? } else { 0 };
             Some(Inst::Lanes(kind, opcode, is_long, r, left, right, number))
         }
     }
-}
-
-fn in_register_is(place: &Place, r: Reg) -> bool {
-    matches!(place, Place::Reg(it) if *it == r)
 }

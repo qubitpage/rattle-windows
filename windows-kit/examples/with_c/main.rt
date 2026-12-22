@@ -1,0 +1,35 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! Sorts and sums with functions written in C, which also call back.
+//!
+//!     C=examples/with_c/numbers.c ./build.sh examples/with_c/main.rt with_c
+//!     C=examples/with_c/numbers.c TARGET=x86_64-linux ./build.sh examples/with_c/main.rt with_c      or aarch64-linux
+
+#![dialect(Rust)]
+#![targets("x86_64-linux", "x86_64-windows")]
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Summary {
+    count: u64,
+    mean: f64,
+    largest: i32,
+}
+
+unsafe extern "C" {
+    fn sort_numbers(numbers: &mut [i32], is_before: extern "C" fn(i32, i32) -> bool);
+    fn summarize(numbers: &[i32]) -> Summary;
+}
+
+extern "C" fn by_last_digit(a: i32, b: i32) -> bool {
+    (a % 10, a) < (b % 10, b)
+}
+
+fn main() {
+    let mut numbers = vec![31, 45, 12, 98, 21, 7, 65, 88];
+    unsafe { sort_numbers(&mut numbers, by_last_digit) };
+    println!("{:?}", numbers);
+    let it = unsafe { summarize(&numbers) };
+    println!("{} numbers, {} on average, {} the largest", it.count, it.mean, it.largest);
+}

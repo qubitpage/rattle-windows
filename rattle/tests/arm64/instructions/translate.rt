@@ -23,7 +23,7 @@ fn main() {
         let length = word(&input, at);
         let name = &input[at..at + 4 + length];
         at += 4 + length;
-        let bytes = match arm64::translate(code, &[], k % 2 == 0) {
+        let bytes = match arm64::translate(code, &[], k % 2 == 0, true) {
             Ok(it) => it.bytes,
             Err(why) => {
                 bad += 1;

@@ -1,0 +1,145 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! Adapters between our calling convention and C's on Windows and on ARM64 Linux, and those for x86-64 Linux where a build has no
+//! recipes for the types. No theorem covers this crate, and nothing that is proved depends on it.
+
+#![targets("x86_64-linux")]
+
+pub mod other;
+mod value;
+pub mod windows;
+mod windows_code;
+
+use adapters::{Error, crossings, declare_functions, define, enter, imported_name, pointers};
+use base::ItemId;
+use foreign::Role;
+use layout::{ItemMap, Types};
+use limits::CompilationConfig;
+use mir::PackedDeclaration;
+use object::{Code, Contents, Declaration, Definition, Object, Symbol, foreign_id};
+use other::Convention;
+
+/// Adds an object of adapters, and makes each `extern "C" fn` pointer point to code, as `adapters::add` does. `declared` has the
+/// types whose recipes the objects may lack, as a program's do that was compiled as a whole.
+pub fn add(
+    objects: Vec<Object>,
+    declared: &[(ItemId, PackedDeclaration)],
+    limits: CompilationConfig,
+) -> Result<Vec<Object>, Error> {
+    let (all, items) = (crossings(&objects), declared_items(&objects, declared, limits));
+    let mut types = Types::new(&items);
+
+    let (mut adapters, mut imports) = (Vec::new(), vec![enter()]);
+    for crossing in &all {
+        adapters.push(define(&mut types, crossing)?);
+        if let Some(name) = imported_name(crossing) {
+            imports.push(Declaration::foreign(name.as_str()));
+        }
+    }
+
+    // An object has to declare all that it refers to, and any may now refer to these.
+    let mut shared = imports.clone();
+    for definition in &adapters {
+        shared.push(definition.declaration().clone());
+    }
+    let mut linked = pointers::redirect(&objects, &all, &shared);
+
+    imports.append(&mut declare_functions(&objects, &all));
+    linked.push(Object::new(adapters, imports));
+    Ok(linked)
+}
+
+/// Like [`add`], for C's conventions on Windows and on ARM64 Linux. `veneer` makes the function that C knows, for a body.
+///
+/// It leaves out what the program lacks: the routines that these use, and each import. The veneers come in the last object, and
+/// apart as symbols, since on ARM64 they are ARM64 code already.
+pub fn add_for(
+    objects: Vec<Object>,
+    declared: &[(ItemId, PackedDeclaration)],
+    limits: CompilationConfig,
+    convention: Convention,
+    veneer: fn(Symbol) -> Code,
+) -> Result<(Vec<Object>, Vec<Symbol>), Error> {
+    let (all, items) = (crossings(&objects), declared_items(&objects, declared, limits));
+    let mut types = Types::new(&items);
+
+    let is_arm64 = convention == Convention::Arm64;
+    let mut imports = if is_arm64 {
+        vec![enter(), other::call_foreign(), other::settle()]
+    } else {
+        vec![other::call_foreign()]
+    };
+    let (mut adapters, mut veneers) = (Vec::new(), Vec::new());
+    let mut bodies = if is_arm64 { vec![enter(), other::from_foreign()] } else { vec![other::from_foreign()] };
+    for crossing in &all {
+        let failed = || Error(crossing.name().clone());
+        let own = foreign::adapter_name(crossing.name().as_str());
+        let named = Declaration::foreign(own.as_str());
+        let body = other::body_of(crossing);
+        match crossing.role() {
+            Role::Import | Role::ShimImport => {
+                let Some(name) = crossing.symbol() else { return Err(failed()) };
+                imports.push(Declaration::foreign(name.as_str()));
+                let code = other::call(&mut types, crossing, Some(foreign_id(name.as_str())), convention).ok_or_else(failed)?;
+                adapters.push(Definition::new(named, Contents::Code(code)));
+            }
+            Role::CallOfPointer => {
+                let code = other::call(&mut types, crossing, None, convention).ok_or_else(failed)?;
+                adapters.push(Definition::new(named, Contents::Code(code)));
+            }
+            Role::Entry => {
+                let code = other::body(&mut types, crossing, convention).ok_or_else(failed)?;
+                veneers.push(Definition::new(named.clone(), Contents::Code(veneer(body.symbol()))));
+                imports.push(named);
+                bodies.push(body.clone());
+                adapters.push(Definition::new(body, Contents::Code(code)));
+            }
+            // On Windows only Rattle's own threads run its code.
+            Role::ThreadEnd if !is_arm64 => {}
+            Role::ThreadEnd => {
+                let code = other::thread_end_body(crossing.function()).ok_or_else(failed)?;
+                adapters.push(Definition::new(named, Contents::Code(code)));
+            }
+        }
+    }
+
+    let mut shared = imports.clone();
+    for definition in &adapters {
+        shared.push(definition.declaration().clone());
+    }
+    let mut linked = pointers::redirect(&objects, &all, &shared);
+    imports.append(&mut declare_functions(&objects, &all));
+    linked.push(Object::new(adapters, imports));
+    let mut symbols = Vec::new();
+    for definition in &veneers {
+        symbols.push(definition.symbol());
+    }
+    linked.push(Object::new(veneers, bodies));
+    Ok((linked, symbols))
+}
+
+/// A type's or an impl's declaration is the interface of its recipe.
+fn declared_items(
+    objects: &[Object],
+    declared: &[(ItemId, PackedDeclaration)],
+    limits: CompilationConfig,
+) -> ItemMap {
+    let mut items = ItemMap::new(limits);
+    for (id, declaration) in declared {
+        items.insert(*id, &declaration.get());
+    }
+    for object in objects {
+        for batch in object.batches() {
+            for definition in batch.definitions() {
+                let interface = definition.declaration().interface();
+                if let Symbol::Recipe(id) = definition.symbol()
+                    && let Ok(packed) = encoding::from_bytes::<PackedDeclaration>(interface)
+                {
+                    items.insert(id, &packed.get());
+                }
+            }
+        }
+    }
+    items
+}

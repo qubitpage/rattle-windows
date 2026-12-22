@@ -8,6 +8,8 @@ This guide takes you from nothing to a Windows program with its own window. It a
 - [Networking](#networking)
 - [A window](#a-window)
 - [Calling any Windows function](#calling-any-windows-function)
+- [C code and DLLs](#c-code-and-dlls)
+- [Faster programs](#faster-programs)
 - [Giving your program to others](#giving-your-program-to-others)
 - [When something goes wrong](#when-something-goes-wrong)
 - [What is missing](#what-is-missing)
@@ -16,11 +18,18 @@ This guide takes you from nothing to a Windows program with its own window. It a
 
 | To build | To run what you built |
 |---|---|
-| x86-64 Linux, or Windows 10 or 11 with WSL 2 | 64-bit Windows on an x86-64 processor |
+| x86-64 Windows, or x86-64 Linux (WSL 2 too) | 64-bit Windows on an x86-64 processor |
 | A processor with AVX2 | A processor with AVX2: Intel Core from 2013 on, AMD Ryzen, or later |
-| The kit, about 45 MB | Nothing else: no runtime, no DLLs of ours |
+| The kit | Nothing else: no runtime, no DLLs of ours |
 
-On Windows, open PowerShell as administrator, run `wsl --install`, restart, and open **Ubuntu** from the Start menu. Then, there or on Linux:
+**On Windows**, unpack [`rattle-for-windows.zip`](https://qubitpage.com/downloads/rattle-windows/rattle-for-windows.zip) into a folder of yours, and open a terminal there. Nothing else is needed: no WSL, no Visual Studio.
+
+```powershell
+.\build examples\hello.rt      # makes hello.exe
+.\hello Ana
+```
+
+**On Linux, or in WSL 2:**
 
 ```sh
 curl -LO https://qubitpage.com/downloads/rattle-windows/rattle-windows-kit.tar.xz
@@ -47,6 +56,8 @@ fn main() {
 ./hi.exe Ana            # WSL starts it as a Windows program
 ```
 
+On Windows itself: `.\build hi.rt`, then `.\hi Ana`. In the rest of this guide, read `./build.sh` as `.\build`; its options are `-Level O3`, `-Dll` and `-Target`.
+
 The two lines at the top matter:
 
 - `#![dialect(Rust)]` chooses the dialect without contracts, where an overflow or a bad index panics, as in Rust.
@@ -59,7 +70,8 @@ A program of several files works as in Rust: write `mod parts;` in `hi.rt`, and 
 | | |
 |---|---|
 | Files and folders | Read, write, append, seek, list, rename, delete, times, read-only |
-| Paths | `C:/Users/ana/x.txt`, `C:\Users\ana\x.txt` and `notes.txt` all work. Paths that std gives **back**, such as `env::current_dir`, look like `/c/Users/ana` |
+| Links | `remove_dir_all` and `is_symlink` see links and junctions as links. std can't make one here |
+| Paths | `C:/Users/ana/x.txt`, `C:\Users\ana\x.txt` and `notes.txt` all work. Paths that std gives **back**, such as `env::current_dir`, look like `/c/Users/ana`. Refused, because a program that checks names wouldn't see through them: a `..` beside a `\`, a `:` anywhere but after a drive, and devices such as `CON` |
 | Console | UTF-8 in and out |
 | Arguments, environment | Unicode |
 | Time | `Instant`, `SystemTime`, `sleep` |
@@ -158,6 +170,29 @@ And the result:
 
 These calls are `unsafe` for a reason: a wrong size or a pointer to something already dropped is a real memory fault, and the compiler can't see it.
 
+## C code and DLLs
+
+Declare the functions, and the compiler makes calls with Microsoft's convention: numbers, floats, structures by value, references, `Option<&T>`, slices as a pointer, and `extern "C"` functions of yours that C calls back.
+
+```rust
+unsafe extern "C" {
+    fn EnumWindows(each: extern "C" fn(usize, &mut Vec<String>) -> i32, list: &mut Vec<String>) -> i32;
+}
+```
+
+| To call | Build with |
+|---|---|
+| Your own C files | `C="numbers.c" ./build.sh app.rt`. It makes `app-c.dll` with mingw-w64, which goes beside `app.exe` |
+| A DLL that you have | `DLLS=some.dll ./build.sh app.rt`, or a `.def` file with its list of functions |
+| A DLL of Windows | `DLLS="user32.dll:EnumWindows,GetWindowTextW" ./build.sh app.rt` |
+| On Windows itself | `.\build app.rt -Dll some.dll`, or `-Dll "user32.dll:EnumWindows,GetWindowTextW"`, with the quotes. For C files, make the DLL first with the C compiler that you use |
+
+[`enum_windows.rt`](examples/enum_windows.rt) and [`with_c`](examples/with_c) are complete. The compiler takes the types that you declare on trust, so a wrong one is a real fault when it runs. A callback may only come on a thread that Rattle started; on any other the program ends. Windows starts such a program only when it finds the DLL and the function.
+
+## Faster programs
+
+`LEVEL=-O3 ./build.sh app.rt`, or `.\build app.rt -Level O3`, runs the whole optimizer. It takes some seconds more, so use it for what you give to others.
+
 ## Giving your program to others
 
 - **The file is all of it.** Copy the `.exe`; it needs no installer.
@@ -179,8 +214,7 @@ These calls are `unsafe` for a reason: a wrong size or a pointer to something al
 
 ## What is missing
 
-- **Proofs.** The kit builds with `--unproved`. Rattle's proofs are about Linux; none covers Windows.
-- Linking C libraries into the program. Loading a DLL works.
-- `-O3` for Windows, and a compiler that itself runs on Windows without WSL.
-- Windows calling back into your code, except for window messages: `EnumWindows` and the like take a function that Rattle can't give.
-- Unix sockets, symbolic links, changing a file's owner, and paths longer than 260 characters.
+- **Proofs of the last steps.** The kit builds with `--unproved`. [What is proved, and what isn't](https://github.com/qubitpage/rattle-windows/blob/main/docs/proof/README.md).
+- **An audit by others.** We made [our own security review](https://github.com/qubitpage/rattle-windows/blob/main/docs/security/REVIEW.md), and say in it what we found.
+- C in the `.exe` itself: it comes in a DLL.
+- Making links, Unix sockets, changing a file's owner, and paths longer than 260 characters.

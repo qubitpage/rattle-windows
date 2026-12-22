@@ -1,0 +1,31 @@
+# Copyright 2026 Qubitpage
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_library")
+load("//compiler/cli:defs.bzl", "all_sources")
+
+rattle_library(
+    name = "target_steps",
+    proved = False,
+    deps = [
+        "//compiler/backend/abi/ffi/adapters",
+        "//compiler/backend/abi/ffi/hosted",
+        "//compiler/backend/abi/ffi/targets:other_adapters",
+        "//compiler/backend/codegen",
+        "//compiler/backend/codegen/targets:other_targets",
+        "//compiler/backend/object",
+        "//compiler/base",
+        "//compiler/cli",
+        "//compiler/driver",
+        "//compiler/mir",
+        "//compiler/pool",
+        "//compiler/pool/parallel",
+        "//library/std",
+    ],
+)
+
+all_sources(
+    name = "sources",
+    crate = "target_steps",
+    leaving_out = ["//compiler/cli"],
+)

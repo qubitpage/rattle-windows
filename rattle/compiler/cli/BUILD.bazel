@@ -54,7 +54,7 @@ all_sources(
 # The bootstrap would take a label on a line of its own for a dependency.
 genrule(
     name = "source_hash",
-    srcs = [":sources"] + ["//compiler/cli/rattle:sources"],
+    srcs = [":sources"] + ["//compiler/cli/rattle:sources"] + ["//compiler/cli/targets:sources"],
     outs = ["source.hash"],
     cmd = "$(location //bazel:hash_sources.sh) $(SRCS) > $@",
     tools = ["//bazel:hash_sources.sh"],

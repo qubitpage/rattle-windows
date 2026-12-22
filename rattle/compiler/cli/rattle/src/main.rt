@@ -24,6 +24,7 @@ mod proofs;
 mod proved;
 mod sources;
 mod testing;
+mod verified;
 
 use cli::arguments::{Arguments, Level, Step, USAGE};
 use cli::disk;
@@ -62,7 +63,7 @@ fn run() -> Result<(), String>
     let Ok(words) = std::env::try_args() else {
         return Err(String::from("error: can't read the arguments as UTF-8"));
     };
-    let words: Vec<String> = words.skip(1).collect();
+    let words: Vec<String> = target_steps::with_files(words.skip(1).collect())?;
     if asks_for_help(&words) {
         return print_usage();
     }
@@ -108,6 +109,7 @@ fn run() -> Result<(), String>
             pool.end(started);
             Ok(())
         }
+        Step::Compile => verified::compile(&arguments, &pool),
         Step::Bodies => bodies::bodies(&arguments, &pool),
         Step::Export => bodies::export(&arguments),
         Step::Object if !matches!(arguments.level(), Level::Baseline) => {
@@ -117,9 +119,9 @@ fn run() -> Result<(), String>
         | Step::CodegenInterface
         | Step::Shims
         | Step::Mir
-        | Step::Object
-        | Step::Imports
-        | Step::Link => { cli::compile(&arguments, &pool) }
+        | Step::Object => { cli::compile(&arguments, &pool) }
+        Step::Imports => target_steps::imports(&arguments, &pool),
+        Step::Link => target_steps::link(&arguments, &pool),
         Step::TestList => testing::list(&arguments, &pool),
     }
 }

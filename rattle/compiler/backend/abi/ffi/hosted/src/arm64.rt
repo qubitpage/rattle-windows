@@ -1,0 +1,210 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! The ARM64 code of a hosted program for ARM64 Linux and Android. The rest of it is x86-64 code like the other's, which
+//! the link translates.
+//!
+//! Translated code can't call C and C can't call it, since each has its own stack pointer and registers for arguments. So:
+//!
+//! - an import's own name is a jump that C could call too, and our code calls it through `_call_foreign`;
+//! - the runtime's own calls of libc go through a routine for each of the functions in `LIBC`;
+//! - what C may call is a *veneer*, which sets up our stack and goes to the function's body.
+//!
+//! No theorem covers these.
+
+use crate::arm64_code as code;
+use crate::boundary::LIBC;
+use crate::routines::routine;
+use object::{Batch, Code, Contents, Declaration, Definition, Field, Marker, Object, Relocation, Symbol, foreign_id};
+
+/// Writes instructions, with references in the form that the link shortens.
+#[derive(Drop)]
+struct Writer {
+    bytes: Vec<u8>,
+    /// Where an address is computed, its register, and its target.
+    addresses: Vec<(usize, u32, Symbol)>,
+}
+
+impl Writer {
+    fn new() -> Writer {
+        Writer { bytes: Vec::new(), addresses: Vec::new() }
+    }
+
+    fn put(&mut self, word: u32) {
+        self.bytes.extend_from_slice(&word.to_le_bytes());
+    }
+
+    /// It changes `x15` too.
+    fn address(&mut self, register: u32, target: Symbol) {
+        self.addresses.push((self.bytes.len(), register, target));
+        self.put(0);
+        self.put(0xb980_000f | register << 5); // ldrsw x15, [d]
+        self.put(0x8b0f_0000 | register << 5 | register); // add d, d, x15
+    }
+
+    fn jump(&mut self, register: u32) {
+        self.put(0xd61f_0000 | register << 5);
+    }
+
+    fn finish(mut self) -> Code {
+        let mut relocations = Vec::new();
+        for (at, register, target) in std::mem::take(&mut self.addresses) {
+            let word = self.bytes.len();
+            let back = low_word(word.saturating_sub(at) as u64);
+            let adr = 0x1000_0000 | (back >> 2) << 5 | register;
+            for (index, byte) in adr.to_le_bytes().iter().enumerate() {
+                if let Some(place) = self.bytes.get_mut(at.saturating_add(index)) {
+                    *place = *byte;
+                }
+            }
+            self.put(back);
+            relocations.push(Relocation::new(low_word(word as u64), Field::WordLow, target));
+        }
+        checked(&self.bytes, relocations)
+    }
+}
+
+fn low_word(number: u64) -> u32 {
+    (number % 0x1_0000_0000) as u32
+}
+
+/// Each relocation is inside the code, so the trap is never used.
+fn checked(bytes: &[u8], relocations: Vec<Relocation<Symbol>>) -> Code {
+    match Code::checked(bytes, relocations) {
+        Some(code) => code,
+        None => plain(&[0, 0, 0x20, 0xd4]), // brk #0
+    }
+}
+
+fn define(declaration: Declaration, code: Code) -> Definition {
+    Definition::new(declaration, Contents::Code(code))
+}
+
+fn plain(bytes: &[u8]) -> Code {
+    Code::new(bytes.to_vec(), Vec::new())
+}
+
+/// It calls the function in `r12` with the frame in `r13`.
+pub fn call_foreign() -> Declaration {
+    routine("_call_foreign")
+}
+
+/// Puts C's stack pointer where a signal's handler can't reach our stack.
+pub fn settle() -> Declaration {
+    routine("_settle")
+}
+
+fn runtime_call(name: &str) -> Declaration {
+    routine(&format!("libc's {name}"))
+}
+
+/// The function that C knows, for a body of `other_adapters::other`.
+pub fn veneer(body: Symbol) -> Code {
+    let mut code = Writer::new();
+    code.address(9, body);
+    code.address(11, adapters::enter().symbol());
+    code.address(17, routine("_from_foreign").symbol());
+    code.jump(17);
+    code.finish()
+}
+
+/// The function that libc knows, for a routine that takes a word at most.
+pub fn libc_veneer(body: Symbol) -> Code {
+    let mut code = Writer::new();
+    code.address(9, body);
+    code.address(17, routine("_from_libc").symbol());
+    code.jump(17);
+    code.finish()
+}
+
+pub fn jump_to(target: Symbol) -> Code {
+    let mut code = Writer::new();
+    code.address(17, target);
+    code.jump(17);
+    code.finish()
+}
+
+/// An import as a jump to this far below the load address.
+pub fn stub(name: &str, distance: u64) -> Definition {
+    let mut code = Writer::new();
+    code.address(16, Symbol::Marker(Marker::LoadAddress));
+    code.put(0x5800_0000 | 3 << 5 | 17); // ldr x17, the number after the jump
+    code.put(0xcb11_0000 | 16 << 5 | 16); // sub x16, x16, x17
+    code.jump(16);
+    code.put(low_word(distance));
+    code.put(low_word(distance >> 32));
+    define(Declaration::foreign(name), code.finish())
+}
+
+/// The routines, which every program has.
+pub fn definitions() -> Vec<Definition> {
+    let mut all = vec![
+        define(call_foreign(), plain(code::CALL_FOREIGN)),
+        define(settle(), plain(code::SETTLE)),
+        define(routine("_from_foreign"), plain(code::FROM_FOREIGN)),
+        define(routine("_from_libc"), plain(code::FROM_LIBC)),
+    ];
+    for name in LIBC {
+        let mut call = Writer::new();
+        call.address(17, Symbol::Function(foreign_id(name)));
+        call.bytes.extend_from_slice(code::CALL_LIBC);
+        all.push(define(runtime_call(name), call.finish()));
+    }
+    all
+}
+
+/// Sends the runtime's calls of libc to those routines.
+pub fn redirect(object: &Object) -> Object {
+    let mut to = Vec::new();
+    for name in LIBC {
+        to.push((Symbol::Function(foreign_id(name)), runtime_call(name).symbol()));
+    }
+    let find = |old: Symbol| match to.iter().find(|it| it.0 == old) {
+        Some((_, new)) => *new,
+        None => old,
+    };
+
+    let mut batches = Vec::new();
+    for batch in object.batches() {
+        let mut definitions = Vec::new();
+        for definition in batch.definitions() {
+            let Contents::Code(code) = definition.contents() else {
+                definitions.push(definition.clone());
+                continue;
+            };
+            let mut relocations = Vec::new();
+            for it in code.relocations() {
+                relocations.push(Relocation::new(it.offset(), it.field(), find(it.target())));
+            }
+            definitions.push(define(definition.declaration().clone(), checked(code.bytes(), relocations)));
+        }
+        batches.push(Batch::new(definitions));
+    }
+    let mut imports = object.imports().to_vec();
+    for name in LIBC {
+        imports.push(runtime_call(name));
+    }
+    Object::from_batches(batches, imports)
+}
+
+/// How the image's `main` or constructor jumps into the program. The last word is for the distance from it to the target.
+pub fn jump_into_program() -> Vec<u8> {
+    let mut code = Writer::new();
+    code.put(0x5800_0000 | 4 << 5 | 16); // ldr x16, the word
+    code.put(0x1000_0000 | 3 << 5 | 17); // adr x17, the word
+    code.put(0x8b11_0000 | 16 << 5 | 16); // add x16, x16, x17
+    code.jump(16);
+    code.put(0);
+    code.put(0);
+    code.bytes
+}
+
+/// `main` first puts in `rbx` the first stack pointer, which is a word below `argv`.
+pub fn main_code() -> Vec<u8> {
+    let mut bytes = 0xd100_2033u32.to_le_bytes().to_vec(); // sub x19, x1, #8
+    bytes.append(&mut jump_into_program());
+    bytes
+}
+
+/// A jump through the global offset table, whose entry the system's linker fills in: `adrp x16`, `ldr x16, [x16]` and `br x16`.
+pub const GOT_JUMP: [u8; 12] = [0x10, 0, 0, 0x90, 0x10, 0x02, 0x40, 0xf9, 0x00, 0x02, 0x1f, 0xd6];

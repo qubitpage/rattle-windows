@@ -6,6 +6,7 @@
 
 use crate::proved::worded;
 use crate::{config, notes};
+use backend::Config;
 use base::ItemId;
 use cli::arguments::{Arguments, Level};
 use cli::exports::{self, Export};
@@ -15,7 +16,7 @@ use cli::{disk, messages, render};
 use codegen::BuildError;
 use limits::CompilationConfig;
 use link_versions::Versions;
-use mir_library::{Bodies, LoadError, Visible};
+use mir_library::{Bodies, LoadError, Source, Visible};
 use object::Object;
 use pool::Pool;
 
@@ -221,6 +222,44 @@ fn with_whole(
     Ok(crates)
 }
 
+/// The same with whole summaries, as `Bodies::program` and the optimizer need them.
+fn with_summaries(crate_bodies: Bodies) -> Bodies {
+    let (roots, foreign, linked) = (crate_bodies.roots().to_vec(), crate_bodies.foreign().to_vec(), crate_bodies.linked().to_vec());
+    let (mut functions, declarations) = crate_bodies.into_items();
+    for function in &mut functions {
+        if let Some(source) = &mut function.source {
+            let whole = Source::new(source.function.clone(), source.summary.hint);
+            *source = whole;
+        }
+    }
+    Bodies::with_foreign(functions, declarations, roots, foreign).with_linked(linked)
+}
+
+/// The code of a whole program. No theorem covers it.
+#[never_panics]
+#[unconfined]
+pub fn whole_object(
+    arguments: &Arguments<'_>,
+    crates: Vec<Bodies>,
+    config: Config,
+    pool: &Pool,
+) -> Result<Object, String> {
+    let mut summarized = Vec::new();
+    for it in crates {
+        summarized.push(with_summaries(it));
+    }
+    let program = merged(arguments, summarized)?;
+    let mut workers = config::workers(arguments, config, pool)?;
+    if arguments.is_arm64 {
+        for worker in workers.iter_mut() {
+            worker.keep_to_128_bits();
+        }
+    }
+    let (name, limits) = (arguments.crate_name, arguments.limits);
+    let outcome = objects::compile(name, &[program], config, limits, &mut workers, pool);
+    accepted(arguments, outcome)
+}
+
 /// One crate, with all that `main` or foreign code can reach.
 #[never_panics]
 #[unconfined]
@@ -237,7 +276,12 @@ fn as_one(
         crates.push(bodies);
     }
     check_versions(&all)?;
+    merged(arguments, crates)
+}
 
+#[never_panics]
+#[unconfined]
+fn merged(arguments: &Arguments<'_>, crates: Vec<Bodies>) -> Result<Bodies, String> {
     let mut roots = vec![ItemId::root(arguments.crate_name).child("main")];
     'crates: for bodies in &crates {
         driver::add_crossings(bodies.functions(), bodies.declarations(), &mut roots);

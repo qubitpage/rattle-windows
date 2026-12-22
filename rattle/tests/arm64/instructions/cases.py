@@ -1,6 +1,6 @@
 # Copyright 2026 Qubitpage
 # SPDX-License-Identifier: Apache-2.0
-"""Writes short runs of the x86-64 instructions that the baseline and quick generators use, encoded as those do.
+"""Writes short runs of the x86-64 instructions that the compiler's generators use, encoded as those do.
    cases.py OUT [SEED [COUNT]]       a file of: how many, then for each its size, its bytes and its name's size and name
 A name's first letter says what its xmm registers hold: anything (0), one single (s) or double (d), four singles (S) or two
 doubles (D), or the same with results of the other kind (e and E for d and D, t and T for s and S), or that it uses ymm15 (w). Of s and d only the low part counts, and every NaN counts as the same."""
@@ -252,6 +252,126 @@ for k in range(count):
         for code, kind in all_of.items():
             case(f"q-lanes{pp}-{code:x}", vex(pp, code & 0xFFFF, code >> 16, x, y, z), kind=kind)
     for pp, code, kind, tail in ONE: case(f"q-lanes{pp}-{code:x}-{tail.hex()}", vex(pp, code, 0, x, 0, y, tail), kind=kind[0] if len(kind) == 1 else {"Ds": "E", "Sd": "T"}[kind])
+# What the optimizing generator adds, on 128 bits: `old` is a form with no VEX prefix, and `new` one with it, always the longer.
+def body(r, m, tail=b""):
+    if not isreg(m) and m[0] is None: return b((r & 7) << 3 | 4, m[2] << 6 | (m[1] & 7) << 3 | 5) + i32(m[3]) + tail
+    return modrm(r, m) + tail
+def ends(m): return (m, 0) if isreg(m) else (m[0] or 0, m[1] if m[1] is not None else 4)
+def old(pp, code, w, r, m, tail=b"", low=False):
+    base, index = ends(m); v = (w == 8) << 3 | (r >> 3) << 2 | (index >> 3) << 1 | base >> 3
+    return (b([0, 0x66, 0xF3, 0xF2][pp]) if pp else b"") + (b(0x40 | v) if v or low else b"") + {0: b"", 0x0F: b(0x0F), 0x38: b(0x0F, 0x38), 0x3A: b(0x0F, 0x3A)}[code >> 8] + b(code) + body(r, m, tail)
+def new(pp, code, w, r, l, m, tail=b""):
+    base, index = ends(m); where = {0x0F: 1, 0x38: 2, 0x3A: 3}[code >> 8]
+    return b(0xC4, (r >> 3 ^ 1) << 7 | (index >> 3 ^ 1) << 6 | (base >> 3 ^ 1) << 5 | where, (w == 8) << 7 | (15 - l) << 3 | pp, code) + body(r, m, tail)
+def sized(w, code, r, m, tail=b""): return old(w == 2, code - (w == 1), w, r, m, tail, w == 1)
+def spot(w=8):
+    if R.random() < .15: return b"", (None, R.choice([rbx, rbp]), 0, w * R.randrange(-20, 20))
+    return place(w)
+def any_of(w, r): return (b"", r) if R.random() < .5 else spot(w)
+def some(w, n): return b(n) if w == 1 else struct.pack("<h", n) if w == 2 else i32(n)
+tables = []
+NO_CARRY = [4, 5, 0, 1, 8, 9, 12, 13, 14, 15]
+SINGLES = {0x58: "add", 0x59: "mul", 0x5C: "sub", 0x5E: "div", 0x51: "sqrt"}
+for k in range(count):
+    d, s, e = pick(), pick(), pick()
+    for w in (1, 2, 4, 8):
+        q = f"o{w}-"; top = 1 << (8 * w - 1)
+        def small():
+            n = R.choice([0, 1, -1, 5, 127, -128, top - 1, -top, R.randrange(-top, top)]); n = max(-top, min(top - 1, n)); return max(-2**31, min(2**31 - 1, n))
+        for o, n in enumerate(["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"]):
+            if o in (2, 3) and w < 4: continue
+            before = R.choice([alu(0, pick(), pick()), op(4, 0x2B, pick(), pick()), old(0, 0x0FA3, 8, pick(), pick())]) if o in (2, 3) else b""
+            look = (lambda *no: see2(SIGNED, *no) if R.random() < .7 else b"")
+            set_up, m = any_of(w, s); case(q + n, before, set_up, sized(w, 8 * o + 3, d, m), look(d))
+            set_up, m = spot(w); case(q + n + "-to", before, set_up, sized(w, 8 * o + 1, s, m), look()); case(q + n + "-to-reg", before, sized(w, 8 * o + 1, s, d), look(d))
+            set_up, m = any_of(w, d); case(q + n + "-number", before, set_up, sized(w, 0x81, o, m, some(w, small())), look(d))
+            if w > 1: case(q + n + "-byte", before, set_up, sized(w, 0x83, o, m, b(R.choice([0, 1, 2, -1, 127, -128]))), look(d))
+        set_up, m = any_of(w, d); case(q + "test", set_up, sized(w, 0x85, s, m), look()); case(q + "test-number", set_up, sized(w, 0xF7, 0, m, some(w, small())), look())
+        for o, n, code in ((2, "not", 0xF7), (3, "neg", 0xF7), (0, "inc", 0xFF), (1, "dec", 0xFF)):
+            set_up, m = any_of(w, d); first = R.choice([b"", b"", movs(d, R.choice([0, 1, -1, 127, 128, 255, 256, 32767, 32768, 65535, 2**31 - 1, -2**31]))]); see3 = R.random() < .7
+            case(q + n, first if m != d or not set_up else b"", set_up, sized(w, code, o, m), see2(SIGNED if n == "neg" else NO_CARRY, d) if see3 and n != "not" else b"")
+        case(q + "not-flags", op(8, 0x3B, d, s), sized(w, 0xF7, 2, d), see2(SIGNED, d))
+        set_up, m = spot(w); case(q + "store-number", set_up, sized(w, 0xC7, 0, m, some(w, small())))
+        if w < 4:
+            for name, code, wide_ in (("movsx", 0x0FBD + w, 4), ("movsx", 0x0FBD + w, 8), ("movzx", 0x0FB5 + w, 4)):
+                set_up, m = any_of(w, s); case(f"{q}{name}{wide_}", set_up, old(0, code, wide_, d, m, low=w == 1))
+            continue
+        case(q + "lea-none", old(0, 0x8D, w, d, (None, s, R.randrange(4), number())))
+        for o in (0, 4, 5, 7): set_up, m = spot(w); n = R.choice([1, 8 * w - 1, R.randrange(1, 8 * w)]); case(q + f"shift{o}-to", set_up, old(0, 0xC1, w, o, m, b(n)), see2([4, 5, 8, 9]) if o and R.random() < .6 else b""); case(q + f"shift-cl{o}-to", old(0, 0xD3, w, o, (rbx, None, 0, w * R.randrange(-9, 9))))
+        case(q + "cdq", b(0x48, 0x99) if w == 8 else b(0x99)); c = R.choice(SIGNED); set_up, m = any_of(w, s); case(q + f"cmov{c}", set_up, sized(R.choice([1, 2, 4, 8]), 0x3B, pick(), pick()), old(0, 0x0F40 + c, w, d, m))
+        for n, digit in (("blsi", 3), ("blsr", 1)): set_up, m = any_of(w, s); case(q + n, set_up, new(0, 0x38F3, w, digit, d, m), see2([4, 5, 8, 9], d) if R.random() < .7 else b"")
+        set_up, m = any_of(w, s); case(q + "andn", set_up, new(0, 0x38F2, w, d, e, m), see2(SIGNED, d) if R.random() < .7 else b"")
+        few = R.choice([b"", movi(s, big()), movs(s, R.choice([0, 0x0F0F0F0F, 0x7F7F7F7F, -2**31, -1]))])
+        for n, pp in (("pdep", 3), ("pext", 2)):
+            set_up, m = any_of(w, s); case(q + n, few, set_up, new(pp, 0x38F5, w, d, e, m)); case(q + n + "-flags", few, op(8, 0x3B, d, e), new(pp, 0x38F5, w, d, e, s), see2(SIGNED, d))
+        low = pick(d); set_up, m = any_of(w, s); case(q + "mulx", set_up, new(3, 0x38F6, w, d, low, m)); case(q + "mulx-flags", op(8, 0x3B, d, e), new(3, 0x38F6, w, d, low, m if isreg(m) else s), see2(SIGNED, d, low))
+        set_up, m = any_of(w, s); case(q + "rorx", set_up, new(3, 0x3AF0, w, d, 0, m, b(R.randrange(8 * w))))
+        for o, n in ((0xA3, "bt"), (0xAB, "bts"), (0xBB, "btc")): case(q + n, old(0, 0x0F00 + o, w, s, d), see2([2, 3], d) if R.random() < .7 else b""); case(q + n + "-carry", old(0, 0x0F00 + o, w, s, d), op(8, R.choice([0x1B, 0x13]), e, pick()), see2(SIGNED, e))
+        case(q + "jump-carry", old(0, 0x0FA3, w, s, d), short(R.choice([2, 3]), 10), movi(e, big()))
+    for c in SIGNED: set_up, m = spot(1); case(f"o-set{c}-to", set_up, sized(R.choice([1, 2, 4, 8]), 0x3B, pick(), pick()), old(0, 0x0F90 + c, 4, 0, m, low=True))
+    case("o-prefetch", b(0x0F, 0x18, 0x0B))
+    # A table of offsets, as many as the code after the check allows, with constants after it.
+    n = R.randrange(4); t = pick(); u = pick(t); ways = [movs(e if e not in (t, u) else pick(t, u), 7 + j) for j in range(4)]
+    head = movs(u, n); size = 7 + 7 + 4 + 3 + (2 if t < 8 else 3)
+    code = head + b"?" * size
+    starts = []; rest = b""
+    for j in range(4): starts.append(len(code) + len(rest)); rest += ways[j] + b(0xE9) + i32((3 - j) * 12)
+    pooled = R.random() < .5
+    ending = movs(t, 0) + movs(u, 0)
+    # `lea r, [rip+pool-16]; mov r, [r+16+8]`
+    load_pool = 7 + 4 + (1 if (t & 7) == 4 else 0) if pooled else 0
+    table = len(code) + len(rest) + len(ending) + load_pool + 1
+    lea_t = lambda r, to, at: rex(1, r, 0, 0) + b(0x8D, (r & 7) << 3 | 5) + i32(to - at - 7)
+    dispatch = lea_t(t, table, len(head)) + old(0, 0x63, 8, u, (t, u, 2, 0)) 
+    dispatch += alu(0, u, t) + op(4, 0xFF, 4, u)
+    if len(dispatch) != size:
+        # A base such as rbp or r13 needs one more byte, and a low register one less.
+        grown = len(dispatch) - size; table += grown; starts = [it + grown for it in starts]
+        dispatch = lea_t(t, table, len(head)) + dispatch[7:]
+    entries = b"".join(i32(it - table) for it in starts); pool = table + len(entries); fill = -pool % 16 if pooled else 0
+    tail_ = b""
+    if pooled:
+        at = len(head) + len(dispatch) + len(rest) + len(ending)
+        tail_ = lea_t(t, pool + fill - 16, at) + op(8, 0x8B, t, (t, None, 0, 24))
+        assert len(tail_) == load_pool, (len(tail_), load_pool, t)
+    tables.append((f"0o-offsets{'-pool' if pooled else ''}", head + dispatch + rest + ending + tail_ + b(0xC3) + entries + b(*[0xCC] * fill) + (struct.pack("<3Q", *(R.getrandbits(64) for _ in range(3))) if pooled else b"")))
+    x, y, z = (R.randrange(16) for _ in range(3))
+    for f, (t, up, w) in enumerate((("s", "S", 4), ("d", "d", 8))):
+        pp = 2 + f
+        for code, n in SINGLES.items():
+            case(f"o{t}-{n}", old(pp, 0x0F00 + code, 4, x, y), kind=up); set_up, m = any_of(w, z); case(f"o{t}-{n}-vex", set_up, new(pp, 0x0F00 + code, 4, x, y, m), kind=up)
+        how = b(8 | R.randrange(4)); case(f"o{t}-round", old(1, 0x3A0A + f, 4, x, y, how), kind=up); set_up, m = any_of(w, z); case(f"o{t}-round-vex", set_up, new(1, 0x3A0A + f, 4, x, y, m, how), kind=up)
+        case(f"o{t}-fma", new(1, 0x38B9, 8 * f, x, y, z), kind=up); set_up, m = any_of(w, y); case(f"o{t}-compare", set_up, new(f, 0x0F2E, 4, x, 0, m), see2([2, 3, 4, 5, 6, 7, 10, 11]), kind=t)
+        set_up, m = spot(w); case(f"o{t}-load", set_up, new(pp, 0x0F10, 4, x, 0, m)); case(f"o{t}-store", set_up, new(pp, 0x0F11, 4, x, 0, m))
+        for iw in (4, 8):
+            set_up, m = any_of(iw, s); case(f"o{t}-from-int{iw}", old(pp, 0x0F2A, iw, x, s), kind=up); case(f"o{t}-from-int{iw}-vex", set_up, new(pp, 0x0F2A, iw, x, y, m), kind=up)
+            set_up, m = any_of(w, y); case(f"o{t}-to-int{iw}", old(pp, 0x0F2C, iw, d, y), kind=t); case(f"o{t}-to-int{iw}-vex", set_up, new(pp, 0x0F2C, iw, d, 0, m), kind=t); case(f"o{t}-to-int{iw}-flags", op(8, 0x3B, d, s), old(pp, 0x0F2C, iw, d, y), see2(SIGNED, d), kind=t)
+        set_up, m = any_of(w, z); case(f"o{t}-convert", old(pp, 0x0F5A, 4, x, y), kind="tE"[f]); case(f"o{t}-convert-vex", set_up, new(pp, 0x0F5A, 4, x, y, m), kind="tE"[f])
+        case(f"o{t}-from-xmm", new(1, 0x0F7E, w, x, 0, d)); case(f"o{t}-to-xmm", new(1, 0x0F6E, w, x, 0, s))
+    set_up, m = spot(16); case("o-load16", set_up, new(0, 0x0F10, 4, x, 0, m)); case("o-store16", set_up, new(0, 0x0F11, 4, x, 0, m)); case("o-move16", new(0, 0x0F28, 4, x, 0, y))
+    case("o-shuffle", new(1, 0x0F70, 4, x, 0, y, b(R.randrange(256)))); case("o-align", old(1, 0x3A0F, 4, x, y, b(R.choice([0, 1, 8, 15, 16, 17, 31, 32]))))
+    for pp, code in ((1, 0x0FD7), (0, 0x0F50), (1, 0x0F50)): case(f"o-signs-{pp}{code:x}", new(pp, code, 4, d, 0, y))
+    for code, group in ((0x0F71, 2), (0x0F72, 4), (0x0F73, 8)):
+        for o in (2, 4, 6):
+            if (code, o) != (0x0F73, 4): case(f"o-shift-lanes-{code:x}-{o}", old(1, code, 4, o, x, b(R.choice([1, group * 8 - 1, group * 8, R.randrange(1, group * 8)]))))
+    # The few instructions on 256 bits that are left. What counts of their results is the lower half, and here nothing in xmm15.
+    long = lambda pp, code, r, l, m, tail=b"": (lambda it: it[:2] + b(it[2] | 4) + it[3:])(new(pp, code, 4, r, l, m, tail))
+    for code, w in ((0x3878, 1), (0x3879, 2), (0x3858, 4), (0x3859, 8)): set_up, m = spot(w); case(f"o-wide-spread{w}", set_up, long(1, code, x, 0, m))
+    set_up, m = spot(8); case("o-wide-load", set_up, long(0, 0x0F10, x, 0, m)); case("o-wide-move", long(0, 0x0F28, x, 0, y))
+    for pp, code in ((1, 0x0FD7), (0, 0x0F50), (1, 0x0F50)): case(f"o-wide-signs-{pp}{code:x}", long(1, 0x3A38, x, y, z, b(1)), long(pp, code, d, 0, x))
+    set_up, m = any_of(16, z); case("o-blend", set_up, new(1, 0x3A4C, 4, x, y, m, b(x << 4)))
+    for pp, all_of in LANES.items():
+        for code, kind in {**all_of, **({0x0FF5: "0", 0x3804: "0"} if pp else {})}.items():
+            it, w = code & 0xFFFF, 8 if code >> 16 else 4
+            if (it >> 8) != 0x38 or it not in (0x3845, 0x3846, 0x3847): case(f"o-lanes{pp}-{it:x}", old(pp, it, 4, x, y), kind=kind)
+            set_up, m = any_of(16, z); case(f"o-lanes{pp}-{code:x}-vex", set_up, new(pp, it, w, x, y, m), kind=kind)
+    for f, t in enumerate("SD"):
+        for n in (0, 1, 2, 4): set_up, m = any_of(16, z); case(f"o-lanes-c2-{t}{n}", old(f, 0x0FC2, 4, x, y, b(n)), kind=t); case(f"o-lanes-c2-{t}{n}-vex", set_up, new(f, 0x0FC2, 4, x, y, m, b(n)), kind=t)
+    for pp, code, kind, tail in ONE:
+        kind = kind[0] if len(kind) == 1 else {"Ds": "E", "Sd": "T"}[kind]
+        if (code >> 8) != 0x38 or code < 0x3850: case(f"o-one{pp}-{code:x}-{tail.hex()}", old(pp, code, 4, x, y, tail), kind=kind)
+        if code not in (0x0F5A, 0x0FE6): set_up, m = spot(16); case(f"o-one{pp}-{code:x}-{tail.hex()}-from", set_up, new(pp, code, 4, x, 0, m, tail), kind=kind)
+cases += tables
 with open(out, "wb") as f:
     f.write(struct.pack("<I", len(cases)))
     for name, code in cases: f.write(struct.pack("<I", len(code)) + code + struct.pack("<I", len(name)) + name.encode())

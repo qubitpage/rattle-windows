@@ -281,6 +281,8 @@ sys_futex:                                  # futex(word, op, value, timeout)
         mov     r9d, 0xffffffff             # INFINITE
         test    r10, r10
         jz      8f
+        cmp     dword ptr [r10+4], 0        # a wait of more than 136 years would overflow: without an end
+        jne     8f
         imul    rax, [r10], 1000            # milliseconds, rounded up
         mov     rcx, [r10+8]
         add     rcx, 999999
@@ -484,7 +486,11 @@ sys_clock_gettime:                          # clock_gettime(clock, time)
         jmp     ret_zero
 
 sys_nanosleep:                              # nanosleep(request, remaining)
-        imul    rax, [rdi], 1000
+        mov     rax, [rdi]
+        mov     ecx, 0xfffffffe
+        cmp     rax, rcx                    # so that the milliseconds can't overflow
+        cmova   rax, rcx
+        imul    rax, rax, 1000
         mov     rcx, [rdi+8]
         add     rcx, 999999
         mov     r8, rax

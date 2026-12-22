@@ -7,6 +7,7 @@
 //! a byte that says which it is, its name, a zero and a jump. The system's linker fills in the imports'
 //! jumps, and the join fills in the others.
 
+use crate::arm64;
 use crate::boundary::{Boundary, LIBC};
 use crate::elf::{self, Header, Section, Symbol};
 use assembler::Instruction::{Alu, JumpIndirect, Lea};
@@ -40,6 +41,12 @@ const R_X86_64_64: u64 = 1;
 
 const R_X86_64_GOTPCREL: u64 = 9;
 
+const R_AARCH64_ABS64: u64 = 257;
+
+const R_AARCH64_ADR_GOT_PAGE: u64 = 311;
+
+const R_AARCH64_LD64_GOT_LO12_NC: u64 = 312;
+
 const RELOCATION_BYTES: u64 = 24;
 
 /// A distance counts from its own end, so its addend is -4.
@@ -58,7 +65,7 @@ const CONSTRUCTORS: u64 = 6;
 const TABLE_SYMBOL: u64 = 1;
 
 /// Returns an ELF object with the import table of this program.
-pub fn imports(boundary: &Boundary) -> Vec<u8> {
+pub fn imports(boundary: &Boundary, is_arm64: bool) -> Vec<u8> {
     let (mut names, mut exported) = (BTreeSet::new(), BTreeSet::new());
     for function in LIBC {
         names.insert(function);
@@ -72,7 +79,7 @@ pub fn imports(boundary: &Boundary) -> Vec<u8> {
     }
 
     // An import of an exported name goes through the export's jump.
-    let mut writer = Writer::new(boundary.is_library());
+    let mut writer = Writer::new(boundary.is_library(), is_arm64);
     for name in names.iter() {
         if exported.contains(name) {
             writer.export(name);
@@ -85,9 +92,12 @@ pub fn imports(boundary: &Boundary) -> Vec<u8> {
 
 /// What the table begins with, which ends in a jump to `_start`. A program's `main` first puts in
 /// `rbx` the first stack pointer, which is a word below `argv`. It keeps its arguments' registers.
-pub fn first_code(is_library: bool) -> Vec<u8> {
+pub fn first_code(is_library: bool, is_arm64: bool) -> Vec<u8> {
     if is_library {
-        return jump_into_program();
+        return jump_into_program(is_arm64);
+    }
+    if is_arm64 {
+        return arm64::main_code();
     }
 
     let mut asm = Assembler::new();
@@ -99,12 +109,15 @@ pub fn first_code(is_library: bool) -> Vec<u8> {
         },
     ));
     let mut bytes = asm.finish_short().bytes().to_vec();
-    bytes.append(&mut jump_into_program());
+    bytes.append(&mut jump_into_program(is_arm64));
     bytes
 }
 
 /// Its last word is for the distance from that word to the target.
-fn jump_into_program() -> Vec<u8> {
+fn jump_into_program(is_arm64: bool) -> Vec<u8> {
+    if is_arm64 {
+        return arm64::jump_into_program();
+    }
     let mut asm = Assembler::new();
     let word = asm.new_label();
     asm.jump(RelativeOp::LoadAddress(Rax), word.label());
@@ -134,31 +147,36 @@ pub struct Entry {
     pub(crate) end: u64,
 }
 
-pub fn read_entries(table: &[u8], is_library: bool) -> Option<Vec<Entry>> {
+pub fn read_entries(table: &[u8], is_library: bool, is_arm64: bool) -> Option<Vec<Entry>> {
     let mut entries = Vec::new();
-    let mut start = first_code(is_library).len() as u64;
+    let mut start = first_code(is_library, is_arm64).len() as u64;
     for _count in 0..table.len() {
         if start >= table.len() as u64 {
             break;
         }
-        let entry = entry_at(table, start)?;
+        let entry = entry_at(table, start, is_arm64)?;
         start = entry.end;
         entries.push(entry);
     }
     Some(entries)
 }
 
-fn entry_at(table: &[u8], offset: u64) -> Option<Entry> {
+fn entry_at(table: &[u8], offset: u64, is_arm64: bool) -> Option<Entry> {
     let text = elf::string_at(table, offset)?;
     let (kind, name) = text.split_first()?;
 
     let is_export = *kind == EXPORT;
     let jump_bytes = if is_export {
-        jump_into_program().len()
+        jump_into_program(is_arm64).len()
+    } else if is_arm64 {
+        arm64::GOT_JUMP.len()
     } else {
         JUMP.len()
     };
-    let start = offset.checked_add(text.len() as u64)?.checked_add(1)?;
+    let mut start = offset.checked_add(text.len() as u64)?.checked_add(1)?;
+    if is_arm64 {
+        start = start.checked_next_multiple_of(4)?;
+    }
     Some(Entry {
         name: Name::new(std::str::from_utf8(name).ok()?),
         is_export,
@@ -170,6 +188,7 @@ fn entry_at(table: &[u8], offset: u64) -> Option<Entry> {
 #[derive(Drop)]
 struct Writer {
     is_library: bool,
+    is_arm64: bool,
     table: Vec<u8>,
     relocations: Vec<u8>,
     symbols: Vec<u8>,
@@ -177,10 +196,11 @@ struct Writer {
 }
 
 impl Writer {
-    fn new(is_library: bool) -> Writer {
+    fn new(is_library: bool, is_arm64: bool) -> Writer {
         let mut writer = Writer {
             is_library,
-            table: first_code(is_library),
+            is_arm64,
+            table: first_code(is_library, is_arm64),
             relocations: Vec::new(),
             symbols: vec![0; elf::SYMBOL_BYTES as usize],
             strings: vec![0],
@@ -194,9 +214,19 @@ impl Writer {
 
     fn import(&mut self, name: &str) {
         self.label(IMPORT, name);
-        let distance = self.table.len() as u64 + 2;
+        let start = self.table.len() as u64;
+        let distance = start + 2;
         let symbol = self.symbols.len() as u64 / elf::SYMBOL_BYTES;
         self.symbol(name, elf::STB_GLOBAL, 0, 0);
+        if self.is_arm64 {
+            self.table.extend_from_slice(&arm64::GOT_JUMP);
+            for (at, kind) in [(start, R_AARCH64_ADR_GOT_PAGE), (start + 4, R_AARCH64_LD64_GOT_LO12_NC)] {
+                elf::push(&mut self.relocations, 8, &[at]);
+                elf::push(&mut self.relocations, 4, &[kind, symbol]);
+                elf::push(&mut self.relocations, 8, &[0]);
+            }
+            return;
+        }
         self.table.extend_from_slice(&JUMP);
 
         elf::push(&mut self.relocations, 8, &[distance]);
@@ -208,12 +238,20 @@ impl Writer {
         self.label(EXPORT, name);
         let start = self.table.len() as u64;
         self.symbol(name, elf::STB_GLOBAL | STT_FUNC, TABLE, start);
-        self.table.append(&mut jump_into_program());
+        self.table.append(&mut jump_into_program(self.is_arm64));
     }
 
     fn label(&mut self, kind: u8, name: &str) {
         self.table.push(kind);
         elf::push_string(&mut self.table, name.as_bytes());
+        // ARM64 instructions are at multiples of 4.
+        if self.is_arm64 {
+            for _ in 0..3 {
+                if self.table.len() % 4 != 0 {
+                    self.table.push(0);
+                }
+            }
+        }
     }
 
     fn symbol(&mut self, name: &str, info: u64, section: u64, value: u64) {
@@ -249,7 +287,7 @@ impl Writer {
 
         let mut relocation = Vec::new();
         elf::push(&mut relocation, 8, &[0]);
-        elf::push(&mut relocation, 4, &[R_X86_64_64, TABLE_SYMBOL]);
+        elf::push(&mut relocation, 4, &[if self.is_arm64 { R_AARCH64_ABS64 } else { R_X86_64_64 }, TABLE_SYMBOL]);
         elf::push(&mut relocation, 8, &[0]);
         vec![
             array.with_contents(file, &[0; 8]),
@@ -266,6 +304,7 @@ impl Writer {
 
         let table = Section {
             flags: SHF_ALLOC_EXECINSTR,
+            align: if self.is_arm64 { 8 } else { 0 },
             ..self.section(SECTION_NAME, elf::SHT_PROGBITS)
         };
         let relocations = Section {
@@ -295,6 +334,7 @@ impl Writer {
         sections.append(&mut constructor);
 
         let header = Header {
+            is_arm64: self.is_arm64,
             kind: elf::ET_REL,
             entry: 0,
             segments: 0,

@@ -23,8 +23,6 @@ pub enum BuildError {
     /// The backend gives no code for this item.
     Refused(Name, Refusal),
     Link(link::Error),
-    /// Some of this item's x86-64 code has no translation to ARM64.
-    Untranslated(Name, String),
     /// The room for foreign code doesn't fit a signed 32-bit displacement.
     ForeignStackTooLarge,
     /// An input was compiled with other limits.

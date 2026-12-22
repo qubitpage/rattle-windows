@@ -1,0 +1,18 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the other modules use of `../rattle`'s module of this name.
+
+use cli::arguments::Arguments;
+use cli::messages;
+use codegen::BuildError;
+
+pub fn worded<T>(arguments: &Arguments<'_>, outcome: Result<T, BuildError>) -> Result<T, String> {
+    match outcome {
+        Ok(value) => Ok(value),
+        Err(error) => Err(format!(
+            "error: {}",
+            messages::build_error(&error, &format!("{}::main", arguments.crate_name))
+        )),
+    }
+}

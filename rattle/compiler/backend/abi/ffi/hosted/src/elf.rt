@@ -9,6 +9,9 @@ pub const MAGIC: [u8; 7] = [0x7f, b'E', b'L', b'F', 2, 1, 1];
 
 pub const PAGE_BYTES: u64 = 4096;
 
+/// Some phones and servers have pages of this size.
+pub const ARM64_PAGE_BYTES: u64 = 16384;
+
 pub const ET_REL: u64 = 1;
 
 pub const ET_EXEC: u64 = 2;
@@ -16,6 +19,8 @@ pub const ET_EXEC: u64 = 2;
 pub const ET_DYN: u64 = 3;
 
 const EM_X86_64: u64 = 62;
+
+const EM_AARCH64: u64 = 183;
 
 pub const PT_LOAD: u64 = 1;
 
@@ -61,6 +66,7 @@ pub const MAX_COUNT: usize = 0xfeff;
 
 #[derive(Clone, Copy)]
 pub struct Header {
+    pub(crate) is_arm64: bool,
     pub(crate) kind: u64,
     pub(crate) entry: u64,
     pub(crate) segments: u64,
@@ -73,10 +79,16 @@ pub struct Header {
 
 impl Header {
     pub fn read(file: &[u8]) -> Option<Header> {
-        if !file.starts_with(&MAGIC) || read(file, 18, 2)? != EM_X86_64 {
+        if !file.starts_with(&MAGIC) {
             return None;
         }
+        let is_arm64 = match read(file, 18, 2)? {
+            EM_X86_64 => false,
+            EM_AARCH64 => true,
+            _ => return None,
+        };
         Some(Header {
+            is_arm64,
             kind: read(file, 16, 2)?,
             entry: read(file, 24, 8)?,
             segments: read(file, 32, 8)?,
@@ -93,7 +105,7 @@ impl Header {
     {
         let mut out = MAGIC.to_vec();
         out.resize(16, 0);
-        push(&mut out, 2, &[self.kind, EM_X86_64]);
+        push(&mut out, 2, &[self.kind, if self.is_arm64 { EM_AARCH64 } else { EM_X86_64 }]);
         push(&mut out, 4, &[1]);
         push(&mut out, 8, &[self.entry, self.segments, self.sections]);
         push(&mut out, 4, &[0]);

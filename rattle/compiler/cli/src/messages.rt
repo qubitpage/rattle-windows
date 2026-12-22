@@ -117,6 +117,10 @@ pub fn link_error(error: &link::Error, main: &str) -> String {
     }
 }
 
+pub fn needs_dll(function: &str) -> String {
+    format!("the program calls foreign code through `{function}`, so it needs a `--dll` that has it")
+}
+
 pub fn needs_image(function: &str) -> String {
     format!("the program calls foreign code through `{function}`, so it needs an `--image`")
 }
@@ -214,11 +218,6 @@ pub fn build_error(error: &BuildError, main: &str) -> String {
             allocator_advice(name.as_str())
         ),
         BuildError::Link(error) => link_error(error, main),
-        BuildError::Untranslated(name, why) => format!(
-            "the code of `{}` has no ARM64 translation yet ({}); `--target aarch64-linux` takes no crate that was built with `-O3`",
-            name.as_str(),
-            why
-        ),
         BuildError::ForeignStackTooLarge => String::from(
             "`--foreign-stack` has to be less than 2 GiB",
         ),

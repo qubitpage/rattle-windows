@@ -11,6 +11,7 @@ entry:
         b.eq    clone
         sub     x16, x28, #128
         and     x16, x16, #~15
+        mov     x17, sp                 // C code in the process counts on it (see ../../abi/ffi/asm/arm64.S)
         mov     sp, x16
         stp     x1, x2, [sp]
         stp     x3, x4, [sp, #16]
@@ -19,12 +20,15 @@ entry:
         stp     x4, x3, [sp, #64]
         stp     x2, x7, [sp, #80]
         stp     x5, x6, [sp, #96]
+        str     x17, [sp, #112]
         add     x1, sp, #64
         bl      emulate
         ldp     x1, x2, [sp]
         ldp     x3, x4, [sp, #16]
         ldp     x5, x6, [sp, #32]
         ldp     x7, x8, [sp, #48]
+        ldr     x17, [sp, #112]
+        mov     sp, x17
         ldr     x16, [x28], #8
         ret     x16
 

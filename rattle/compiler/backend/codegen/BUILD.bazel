@@ -13,7 +13,6 @@ rattle_library(
     threads = 8,
     deps = [
         "//compiler/backend/abi/ffi/hosted",
-        "//compiler/backend/arm64",
         "//compiler/backend/abi/layout",
         "//compiler/backend/abi/tables",
         "//compiler/backend/abi/tables/linking:table_linking",
@@ -27,7 +26,6 @@ rattle_library(
         "//compiler/backend/object",
         "//compiler/backend/refinement/linux",
         "//compiler/backend/runtime",
-        "//compiler/backend/runtime_windows",
         "//compiler/backend/runtime/theory:runtime_theory",
         "//compiler/backend/x86/assembler",
         "//compiler/base",

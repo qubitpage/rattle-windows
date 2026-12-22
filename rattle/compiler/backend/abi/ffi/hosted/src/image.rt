@@ -8,7 +8,7 @@
 use crate::elf::{self, Header, PAGE_BYTES, Section, Segment};
 use crate::program::Program;
 use crate::table::{self, Entry};
-use crate::{Boundary, Error, enter, routines, symbols};
+use crate::{Boundary, Error, arm64, enter, routines, symbols};
 use base::Name;
 use limits::MAX_IMAGE_BYTES;
 use object::{Definition, Object, Rope, Run};
@@ -31,6 +31,8 @@ pub struct Image {
     size: u64,
     /// What the program's address is a multiple of.
     align: u64,
+    /// The size of a page, or a multiple of it.
+    page: u64,
 }
 
 impl Image {
@@ -42,15 +44,16 @@ impl Image {
 
         let segments = header.read_segments(&file).ok_or(Error::Malformed)?;
         let sections = header.read_sections(&file).ok_or(Error::Malformed)?;
-        let (base, size) = extent(&file, &segments).ok_or(Error::Malformed)?;
+        let page = if header.is_arm64 { elf::ARM64_PAGE_BYTES } else { PAGE_BYTES };
+        let (base, size) = extent(&file, &segments, page).ok_or(Error::Malformed)?;
 
         let table = find_table(&file, header, &sections).ok_or(Error::NoImports)?;
         let contents = table.contents(&file).ok_or(Error::Malformed)?;
-        let is_library = contents.starts_with(&table::first_code(true));
-        if !contents.starts_with(&table::first_code(is_library)) {
+        let is_library = contents.starts_with(&table::first_code(true, header.is_arm64));
+        if !contents.starts_with(&table::first_code(is_library, header.is_arm64)) {
             return Err(Error::NoImports);
         }
-        let entries = table::read_entries(contents, is_library).ok_or(Error::Malformed)?;
+        let entries = table::read_entries(contents, is_library, header.is_arm64).ok_or(Error::Malformed)?;
 
         if size > MAX_IMAGE_BYTES {
             return Err(Error::TooLarge);
@@ -67,8 +70,13 @@ impl Image {
             entries,
             base,
             size,
-            align: PAGE_BYTES,
+            align: page,
+            page,
         })
+    }
+
+    pub fn is_arm64(&self) -> bool {
+        self.header.is_arm64
     }
 
     /// Returns an object with a jump into the image for each import, and one for the image to reach
@@ -77,13 +85,17 @@ impl Image {
     pub fn stubs(&mut self, boundary: &Boundary, objects: &[Object]) -> Result<Object, Error> {
         self.check_imports(boundary)?;
         self.check_exports(boundary)?;
-        self.align = largest_alignment(objects);
+        self.align = largest_alignment(objects, self.page);
 
         let mut definitions = self.all_stubs().ok_or(Error::Malformed)?;
         for (name, entry) in &boundary.exports {
-            definitions.push(routines::export(name.as_str(), *entry));
+            definitions.push(routines::export(name.as_str(), *entry, self.header.is_arm64));
         }
-        definitions.push(enter::define_drop_locals(boundary.destroy_all));
+        if self.header.is_arm64 {
+            definitions.append(&mut arm64::definitions());
+        } else {
+            definitions.push(enter::define_drop_locals(boundary.destroy_all));
+        }
         Ok(Object::new(definitions, boundary.declare_roots(objects)))
     }
 
@@ -132,7 +144,11 @@ impl Image {
         let mut stubs = Vec::new();
         for entry in &self.entries {
             let distance = to_program.checked_sub(entry.start)?;
-            stubs.push(routines::stub(entry.name.as_str(), distance));
+            stubs.push(if self.header.is_arm64 {
+                arm64::stub(entry.name.as_str(), distance)
+            } else {
+                routines::stub(entry.name.as_str(), distance)
+            });
         }
         Some(stubs)
     }
@@ -144,7 +160,7 @@ impl Image {
 
     /// Fills in the table's jumps into the program.
     fn aim_jumps(&mut self, program: &Program) -> Option<()> {
-        let first_end = table::first_code(self.is_library).len() as u64;
+        let first_end = table::first_code(self.is_library, self.header.is_arm64).len() as u64;
         let mut jumps = vec![(first_end, program.entry)];
 
         let exports = symbols::addresses(program, &routines::export_symbol(""))?;
@@ -181,7 +197,7 @@ impl Image {
     }
 
     fn program_address(&self) -> Option<u64> {
-        let end = self.base.checked_add(self.size)?.checked_add(PAGE_BYTES)?;
+        let end = self.base.checked_add(self.size)?.checked_add(self.page)?;
         end.checked_next_multiple_of(self.align)
     }
 
@@ -232,7 +248,7 @@ impl Image {
                 // only modulo a page, and the address is aligned already.
                 let is_fixed = self.header.kind == elf::ET_EXEC;
                 added.push(Segment {
-                    align: if is_fixed { PAGE_BYTES } else { segment.align },
+                    align: if is_fixed { self.page } else { segment.align },
                     offset: segment.offset.checked_add(self.program_offset()?)?,
                     address: segment.address.checked_add(self.program_address()?)?,
                     ..*segment
@@ -278,13 +294,13 @@ impl Image {
             address: self.base.checked_add(self.size)?,
             file_size: size,
             memory_size: size,
-            align: PAGE_BYTES,
+            align: self.page,
         })
     }
 }
 
-fn largest_alignment(objects: &[Object]) -> u64 {
-    let mut largest = PAGE_BYTES;
+fn largest_alignment(objects: &[Object], page: u64) -> u64 {
+    let mut largest = page;
     for object in objects {
         for batch in object.batches() {
             for definition in batch.definitions() {
@@ -301,7 +317,7 @@ fn padded(bytes: Vec<u8>, size: u64) -> Option<Run> {
 }
 
 /// Returns an image's base and size.
-fn extent(file: &[u8], segments: &[Segment]) -> Option<(u64, u64)> {
+fn extent(file: &[u8], segments: &[Segment], page: u64) -> Option<(u64, u64)> {
     let first = segments.iter().find(|it| it.kind == elf::PT_LOAD)?;
     let base = first.address.checked_sub(first.offset)?;
 
@@ -313,7 +329,7 @@ fn extent(file: &[u8], segments: &[Segment]) -> Option<(u64, u64)> {
             size = size.max(end.checked_sub(base)?);
         }
     }
-    Some((base, size.checked_next_multiple_of(PAGE_BYTES)?))
+    Some((base, size.checked_next_multiple_of(page)?))
 }
 
 /// Whether this is a shared object that may be unloaded. One that names a loader is an executable.

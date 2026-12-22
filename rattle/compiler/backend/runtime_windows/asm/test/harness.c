@@ -2,6 +2,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <wchar.h>
 #include <intrin.h>
 #include "imports.h"
 #include "blobs.h"
@@ -110,13 +112,15 @@ static DWORD WINAPI client(void *u) {
 }
 static int __stdcall mixed(double a, int b, double c, long long d, int e) { return a == 1.5 && b == 7 && c == -2.25 && d == 1LL << 40 && e == 5; }
 
-static int old_wanted;
+#include "fuzz.h"
+static int old_wanted; static unsigned fuzz_count; static uint64_t fuzz_seed;
 static DWORD WINAPI tests(void *unused) {
     AddVectoredExceptionHandler(1, on_fault);
     make_iat();
     disp = VirtualAlloc(0, sizeof DISPATCH, MEM_COMMIT|MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     memcpy(disp, DISPATCH, sizeof DISPATCH);
     set_windows_stack();
+    if (fuzz_count) ExitProcess(fuzz(fuzz_seed, fuzz_count));
 
     /* Letters typed at a console, read in pieces that cut them. */
     if (!GetConsoleWindow() && !AllocConsole()) printf("no console\n");
@@ -352,6 +356,7 @@ static DWORD WINAPI tests(void *unused) {
 
 int main(int argc, char **argv) {
     old_wanted = argc > 1 && !strcmp(argv[1], "old");
+    if (argc > 3 && !strcmp(argv[1], "fuzz")) { fuzz_seed = strtoull(argv[2], 0, 10); fuzz_count = strtoul(argv[3], 0, 10); }
     HANDLE t = CreateThread(0, 4 << 20, tests, 0, 0, 0);   /* commits 4 MiB */
     WaitForSingleObject(t, INFINITE);
     return 3;

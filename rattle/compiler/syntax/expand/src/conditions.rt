@@ -39,6 +39,8 @@ pub struct Configuration {
     pub tests: Tests,
     /// Decides `unix`, `windows`, `target_os`, `target_family` and `target_vendor`.
     pub target_os: TargetOs,
+    /// Whether the crate has to name the target in its `#![targets(..)]`.
+    pub checks_targets: bool,
     /// Each value for which `feature = ".."` holds.
     pub features: Vec<String>,
     pub has_debug_assertions: bool,
@@ -56,6 +58,7 @@ impl Configuration {
         Configuration {
             tests,
             target_os: TargetOs::Linux,
+            checks_targets: true,
             features: Vec::new(),
             has_debug_assertions: true,
             edition: Configuration::NEWEST_EDITION,

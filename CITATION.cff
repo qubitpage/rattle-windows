@@ -9,7 +9,7 @@ authors:
 url: "https://qubitpage.com/rattle-windows"
 repository-code: "https://github.com/qubitpage/rattle-windows"
 license: Apache-2.0
-version: 0.2.0
+version: 0.3.0
 date-released: 2026-12-22
 references:
   - type: software

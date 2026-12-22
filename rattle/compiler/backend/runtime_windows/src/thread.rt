@@ -89,7 +89,7 @@ pub fn start_hosted(
     launch::find_top(&mut asm);
     inputs::copy_strings(&mut asm);
     inputs::record_bounds(&mut asm);
-    run_program(&mut asm, has_clock, main, stack, tables, reserve, fills, true);
+    run_program(&mut asm, has_clock, main, stack, tables, reserve, fills, false);
     asm.finish_short()
 }
 

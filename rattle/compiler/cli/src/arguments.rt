@@ -9,6 +9,7 @@ use runtime::RuntimeConfig;
 
 pub const USAGE: &str = "\
 usage: rattle STEP --crate-name NAME --output FILE [OPTION]... INPUT...
+       @FILE stands for the lines of a file
 
 steps:
   build NAME=ROOT[,DEPENDENCY]...
@@ -31,6 +32,8 @@ steps:
   typing THEOREM          type check a theorem's MIR and check how its statics start; a library isn't
                           proved without this, though a verdict does it if it is missing
   verdict THEOREM...      link the theorems, with dependencies first, and compile their MIR
+  compile MIR             compile what `verdict --mir` wrote, for any target, by a backend that no
+                          theorem covers
   test-list ROOT          write each test's id and name, and how it has to end
 
 options:
@@ -56,6 +59,9 @@ options:
   --codegen-output FILE     where the interface step also writes the codegen interface
   --export-output FILE      where the bodies step also writes what `export` would
   --image FILE              what the system's linker made of the imports, foreign code and libc
+  --imports-output FILE     make build write what the `imports` step would, and link nothing
+  --dll FILE                with --target x86_64-windows, a DLL whose functions the program may call, or a
+                            `.def` file for one, or NAME.dll:FUNCTION,FUNCTION; for build and link
   --axiom PATH              let a verdict with an --image take the contracts of the foreign
                             functions in a crate or MODULE::*, or of this one, as axioms
   --axiom MODULE.NAME       let proofs use Prim.Axiom.lem, Prim.Axiom.ac or an axiom of a --logic;
@@ -141,6 +147,7 @@ option of bodies, object, build and verdict:
   --target NAME  x86_64-linux (default), x86_64-windows or aarch64-linux. A crate builds for a target
                  only if its `#![targets(..)]` lists it, and every crate below it does too.
                  aarch64-linux, which is also for Android, takes crates for x86_64-linux
+  --unchecked-targets  build crates that don't list it too
 
 option of theorem, and of verdict with no --image:
   --processor NAME  x86-64-v3 (default) or x86-64-v4+vbmi2+vnni+vpopcntdq, which needs VBMI
@@ -172,6 +179,7 @@ pub enum Step {
     Theorem,
     Typing,
     Verdict,
+    Compile,
     TestList,
 }
 
@@ -200,6 +208,8 @@ pub struct Arguments<'a> {
     pub codegen_output: Option<&'a str>,
     pub export_output: Option<&'a str>,
     pub image: Option<&'a str>,
+    pub imports_output: Option<&'a str>,
+    pub dlls: Vec<&'a str>,
     pub axioms: Vec<&'a str>,
     /// Their names have dots, unlike a foreign function's path.
     pub logic_axioms: Vec<&'a str>,
@@ -231,6 +241,8 @@ pub struct Arguments<'a> {
     table_space: u64,
     pub uses_avx512: bool,
     pub target_os: TargetOs,
+    /// Whether each crate has to name the target in its `#![targets(..)]`.
+    pub checks_targets: bool,
     /// Whether the program is for ARM64, which the linker translates its code to.
     pub is_arm64: bool,
     pub foreign_stack: u64,
@@ -260,6 +272,8 @@ impl<'a> Arguments<'a> {
             codegen_output: None,
             export_output: None,
             image: None,
+            imports_output: None,
+            dlls: Vec::new(),
             axioms: Vec::new(),
             logic_axioms: Vec::new(),
             logic: Vec::new(),
@@ -290,6 +304,7 @@ impl<'a> Arguments<'a> {
             table_space: limits::DEFAULT_TABLE_SPACE_BYTES,
             uses_avx512: false,
             target_os: TargetOs::Linux,
+            checks_targets: true,
             is_arm64: false,
             foreign_stack: limits::DEFAULT_FOREIGN_STACK_BYTES,
             search_depth: limits::DEFAULT_SEARCH_DEPTH,
@@ -315,6 +330,8 @@ impl<'a> Arguments<'a> {
             } else if word.as_str() == "--watch" {
                 arguments.is_incremental = true;
                 arguments.watches = true;
+            } else if word.as_str() == "--unchecked-targets" {
+                arguments.checks_targets = false;
             } else if word.as_str() == "--untracked" {
                 arguments.is_untracked = true;
             } else if word.as_str() == "--tests" {
@@ -485,10 +502,10 @@ impl<'a> Arguments<'a> {
 
     fn check_level(&self) -> Result<(), String> {
         if (self.level.is_some() || self.fuel.is_some())
-            && !matches!(self.step, Step::Build | Step::Object | Step::Verdict)
+            && !matches!(self.step, Step::Build | Step::Object | Step::Verdict | Step::Compile)
         {
             return Err(String::from(
-                "error: only `build`, `object` and `verdict` take `--fuel`, `-O3` or `--baseline`",
+                "error: only `build`, `object`, `verdict` and `compile` take `--fuel`, `-O3` or `--baseline`",
             ));
         }
         if self.fuel.is_some() && self.level.is_some() {
@@ -512,8 +529,18 @@ impl<'a> Arguments<'a> {
     }
 
     fn check_image(&self) -> Result<(), String> {
-        if self.image.is_some() && !matches!(self.step, Step::Link | Step::Verdict) {
-            return Err(String::from("error: only `link` and `verdict` take an `--image`"));
+        if self.image.is_some() && !matches!(self.step, Step::Build | Step::Link | Step::Verdict) {
+            return Err(String::from("error: only `build`, `link` and `verdict` take an `--image`"));
+        }
+        if self.image.is_some() && self.target_os == TargetOs::Windows {
+            return Err(String::from("error: a program for Windows takes a `--dll` in place of an `--image`"));
+        }
+        if self.imports_output.is_some() && !matches!(self.step, Step::Build) {
+            return Err(String::from("error: only `build` takes `--imports-output`"));
+        }
+        let takes_dlls = self.target_os == TargetOs::Windows && matches!(self.step, Step::Build | Step::Link);
+        if !self.dlls.is_empty() && !takes_dlls {
+            return Err(String::from("error: only `build` and `link` for `--target x86_64-windows` take a `--dll`"));
         }
         if !self.axioms.is_empty()
             && (self.image.is_none() || !matches!(self.step, Step::Verdict))
@@ -539,6 +566,7 @@ impl<'a> Arguments<'a> {
             || has_name(&self.records, path)
             || has_name(&self.bodies, path)
             || matches!(self.image, Some(it) if it == path)
+            || self.dlls.iter().any(|it| *it == path)
             || matches!(self.logic_hashes, Some(it) if it == path)
             || matches!(self.profile, Some(it) if it == path)
     }
@@ -623,6 +651,8 @@ impl<'a> Arguments<'a> {
             "--codegen-output" => return Err(format!("error: {value} doesn't end in `.rtc`")),
             "--if-io-tests" => self.if_io_tests.push(value),
             "--image" => self.image = Some(value),
+            "--imports-output" => self.imports_output = Some(value),
+            "--dll" => self.dlls.push(value),
             "--axiom" if value.contains(".") => self.logic_axioms.push(value),
             "--axiom" => self.axioms.push(value),
             "--logic" => self.logic.push(value),
@@ -705,6 +735,7 @@ fn writes_unproved(step: Step) -> bool {
         | Step::Theorem
         | Step::Typing
         | Step::Verdict
+        | Step::Compile
         | Step::TestList => false,
     }
 }
@@ -739,6 +770,7 @@ fn parse_step(word: &str) -> Result<Step, String> {
         "theorem" => Ok(Step::Theorem),
         "typing" => Ok(Step::Typing),
         "verdict" => Ok(Step::Verdict),
+        "compile" => Ok(Step::Compile),
         "test-list" => Ok(Step::TestList),
         _ => Err(String::from(USAGE)),
     }

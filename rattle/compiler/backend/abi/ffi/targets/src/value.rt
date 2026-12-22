@@ -1,0 +1,122 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the conventions of Windows and of ARM64 ask about a type, over what `adapters` knows of it.
+
+use adapters::classes::{self, add_fields, is_float, layout_of};
+use adapters::plan::instantiate;
+use foreign::Crossing;
+use layout::{Concrete, Types, View};
+use mir::Ty;
+
+/// A value of up to four floats of one size and nothing else, which ARM64 passes in as many registers.
+#[derive(Clone, Copy)]
+pub struct Floats {
+    pub count: u8,
+    /// Of each, in bytes.
+    pub size: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Value {
+    pub size: u64,
+    pub align: u64,
+    /// It is a float itself, and not a struct of one.
+    pub is_float: bool,
+    /// It is a number of 128 bits.
+    pub is_wide: bool,
+    pub floats: Option<Floats>,
+    pub is_signed: bool,
+    pub is_bool: bool,
+    /// It is a slice's address, which C may leave null if the slice is empty.
+    pub starts_slice: bool,
+}
+
+impl Value {
+    pub fn word() -> Value {
+        Value::from(classes::Value::word())
+    }
+
+    fn from(plain: classes::Value) -> Value {
+        Value {
+            size: plain.size,
+            align: plain.align,
+            is_float: plain.is_float,
+            is_wide: false,
+            floats: None,
+            is_signed: plain.is_signed,
+            is_bool: plain.is_bool,
+            starts_slice: plain.starts_slice,
+        }
+    }
+
+    fn of(types: &mut Types<'_>, ty: Concrete) -> Option<Value> {
+        let mut value = Value::from(classes::Value::of(types, ty)?);
+        value.is_wide = matches!(types.try_view(ty)?, View::Scalar(_)) && value.size == 16;
+        value.floats = floats_of(types, ty, value.size);
+        Some(value)
+    }
+
+    pub fn is_large(self) -> bool {
+        self.size > classes::MAX_IN_REGISTERS
+    }
+}
+
+/// The parameters and the result, as `adapters::plan::values` has them.
+pub fn values(types: &mut Types<'_>, crossing: &Crossing) -> Option<(Vec<Value>, Value)> {
+    let header = crossing.header().get();
+    let generic_args = vec![Concrete::scalar(Ty::Unit); header.generics.parameter_count as usize];
+    let environment = instantiate(types, &header.generics, &generic_args)?;
+
+    let mut parameters = Vec::new();
+    for ty in header.parameters.clone() {
+        let value = if crossing.is_slice(parameters.len()) {
+            Value { starts_slice: true, ..Value::word() }
+        } else {
+            Value::of(types, environment.resolve(ty).ok()?)?
+        };
+        parameters.push(value);
+    }
+    Some((parameters, Value::of(types, environment.resolve(header.result).ok()?)?))
+}
+
+/// The floats of a type, if it has only floats of one size, and up to four of them.
+fn floats_of(types: &mut Types<'_>, whole: Concrete, whole_size: u64) -> Option<Floats> {
+    if whole_size == 0 || whole_size > 32 {
+        return None;
+    }
+    let (mut pending, mut float) = (vec![whole], 0u64);
+    while let Some(ty) = pending.pop() {
+        let size = layout_of(types, ty)?.size();
+        if size == 0 {
+            continue;
+        }
+        match types.try_view(ty)? {
+            view if is_float(view) => {
+                if float != 0 && float != size {
+                    return None;
+                }
+                float = size;
+            }
+            View::MaybeUninit(inner) => pending.push(inner),
+            View::Array(..) | View::Instance(_) => {
+                let shape = types.try_shape(ty)?;
+                if shape.tag().size() != 0 {
+                    return None;
+                }
+                let mut fields = Vec::new();
+                add_fields(shape, 0, &mut fields)?;
+                for (_, field) in fields {
+                    pending.push(field);
+                }
+            }
+            _ => return None,
+        }
+    }
+    let count = whole_size.checked_div(float)?;
+    if count > 4 || !matches!(float, 4 | 8) {
+        return None;
+    }
+    Some(Floats { count: count as u8, size: float })
+}
+

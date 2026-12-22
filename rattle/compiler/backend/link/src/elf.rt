@@ -105,37 +105,6 @@ pub fn write(sizes: &Sizes, entry: u64, body: Rope, symbols: SymbolTable, pool: 
     file
 }
 
-/// Like [`write`], for ARM64, with segments that start at multiples of `align`. No theorem covers it.
-#[partial]
-pub fn write_arm64(sizes: &Sizes, entry: u64, body: Rope, symbols: SymbolTable, pool: &Pool, align: u64) -> Rope {
-    let build_id = build_id::compute(sizes, entry, &body, &symbols, pool);
-    let sections = SectionTable::new(sizes, &symbols);
-
-    let mut page = first_page(sizes, entry, sections.offset(), build_id);
-    page[MACHINE_OFFSET..MACHINE_OFFSET + 2].copy_from_slice(&EM_AARCH64.to_le_bytes());
-    // The three segments that are loaded come after the one of the headers themselves.
-    for k in 1..4 {
-        let at = (SEGMENTS_OFFSET + k * SEGMENT_BYTES) as usize + ALIGN_OFFSET;
-        page[at..at + 8].copy_from_slice(&align.max(if k == 1 { sizes.align() } else { 0 }).to_le_bytes());
-    }
-
-    let mut file = Rope::new();
-    file.push(page);
-    file.append(body);
-    file.append(symbols.entries);
-    file.append(symbols.names);
-    file.push(sections.into_bytes());
-    file
-}
-
-/// Where the ELF header has the processor.
-const MACHINE_OFFSET: usize = 18;
-
-const EM_AARCH64: u16 = 183;
-
-/// Where a segment's record has its alignment.
-const ALIGN_OFFSET: usize = 48;
-
 pub fn write_pointer_entry(out: &mut Vec<u8>, place: u64, target: u64)
     ensures { out.new ≡ out.old ++ pointer_entry place target }
 {

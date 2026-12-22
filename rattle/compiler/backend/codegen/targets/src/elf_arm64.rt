@@ -1,0 +1,229 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! ARM64 executables for Linux and Android, from objects whose code is ARM64 already. The file is as on x86-64, but for
+//! the processor in its header, and for its segments: they start at multiples of 16 KiB, as newer Android phones need.
+//!
+//! The translator writes a reference as a word with the distance and code that adds it, which reaches everything. Once every
+//! item has its place, `shorten` writes instructions with the distance in them over that code, where they reach.
+
+use link::layout::Layout;
+use link::parts::Parts;
+use link::section::Section;
+use link::{Error, contents, elf, reach};
+use base::{ItemId, Name};
+use object::{Batch, Code, Contents, Data, Declaration, Definition, Field, Object, Rope, Runtime, Symbol};
+use pool::Pool;
+
+pub const SEGMENT_ALIGN: u64 = 16384;
+
+/// Makes an ARM64 executable that starts at `Runtime::Start`. It has no stubs, so it is at most 2 GiB.
+pub fn link_arm64(objects: &mut Vec<Object>, pool: &Pool) -> Result<Rope, Error> {
+    let (text, variables) = {
+        let layout = Layout::new_in(objects.as_slice(), pool)?;
+        (layout.sizes().start(Section::Text), layout.sizes().start(Section::Data))
+    };
+    let before_text = missing(text);
+    objects.push(padding(before_text, missing(variables + before_text)));
+
+    let objects = objects.as_slice();
+    let shortened = {
+        let layout = Layout::new_in(objects, pool)?;
+        if !reach::is_small(&layout) {
+            return Err(Error::TooLarge);
+        }
+        shorten(objects, &layout)
+    };
+    // No size has changed, so every item is where it was.
+    let objects = shortened.as_slice();
+    let layout = Layout::new_in(objects, pool)?;
+    if !layout.defines(Symbol::Runtime(Runtime::Start)) {
+        return Err(Error::NoStart);
+    }
+    let Parts { pointers, rodata, text, variables } = Parts::new(objects, &layout, pool)?;
+    let body = elf::join_sections(
+        layout.sizes(),
+        relocations(contents::joined(pointers)),
+        contents::joined(rodata),
+        contents::joined(text),
+        contents::joined(variables),
+    );
+    let symbols = elf::SymbolTable::new(&layout, pool)?;
+    let entry = layout.address(Symbol::Runtime(Runtime::Start));
+    let align = SEGMENT_ALIGN.max(layout.sizes().align());
+    Ok(as_arm64(elf::write(layout.sizes(), entry, body, symbols, pool), align))
+}
+
+/// The file for x86-64 with ARM64's number in its header, and with segments that start at multiples of `SEGMENT_ALIGN`.
+fn as_arm64(file: Rope, first_align: u64) -> Rope {
+    let mut out = Rope::new();
+    for (index, run) in file.into_runs().into_iter().enumerate() {
+        if index > 0 {
+            out.push_run(run);
+            continue;
+        }
+        let (bytes, zeros) = run.parts();
+        let mut page = bytes.to_vec();
+        page[MACHINE_OFFSET..MACHINE_OFFSET + 2].copy_from_slice(&EM_AARCH64.to_le_bytes());
+        // The three segments that are loaded come after the one of the headers themselves.
+        for k in 1..4 {
+            let at = SEGMENTS_OFFSET + k * SEGMENT_BYTES + ALIGN_OFFSET;
+            page[at..at + 8].copy_from_slice(&(if k == 1 { first_align } else { SEGMENT_ALIGN }).to_le_bytes());
+        }
+        page.resize(page.len() + zeros, 0);
+        out.push(page);
+    }
+    out
+}
+
+/// Where the ELF header has the processor.
+const MACHINE_OFFSET: usize = 18;
+
+const EM_AARCH64: u16 = 183;
+
+const SEGMENTS_OFFSET: usize = 64;
+
+const SEGMENT_BYTES: usize = 56;
+
+/// Where a segment's record has its alignment.
+const ALIGN_OFFSET: usize = 48;
+
+/// The list of pointers, with ARM64's number for what each entry says. The program itself reads the list, and not the number.
+fn relocations(list: Rope) -> Rope {
+    let mut bytes: Vec<u8> = Vec::new();
+    for run in list.runs() {
+        let (part, zeros) = run.parts();
+        bytes.extend_from_slice(part);
+        bytes.resize(bytes.len() + zeros as usize, 0);
+    }
+    for entry in 0..bytes.len() / 24 {
+        bytes[entry * 24 + 8..entry * 24 + 16].copy_from_slice(&R_AARCH64_RELATIVE.to_le_bytes());
+    }
+    let mut out = Rope::new();
+    out.push(bytes);
+    out
+}
+
+const R_AARCH64_RELATIVE: u64 = 1027;
+
+/// How far the next segment's start is.
+fn missing(address: u64) -> u64 {
+    (SEGMENT_ALIGN - address % SEGMENT_ALIGN) % SEGMENT_ALIGN
+}
+
+/// Constants and code that nothing uses, so that what follows them starts later.
+fn padding(constants: u64, code: u64) -> Object {
+    let mut definitions = Vec::new();
+    let id = ItemId::root("_arm64_padding");
+    if constants > 0 {
+        let contents = Contents::Constant(Data::new(vec![0; constants as usize], Vec::new(), 1));
+        definitions.push(item(Symbol::Static(id), contents));
+    }
+    if code > 0 {
+        definitions.push(item(Symbol::Function(id), Contents::Code(Code::new(vec![0; code as usize], Vec::new()))));
+    }
+    Object::new(definitions, Vec::new())
+}
+
+fn item(symbol: Symbol, contents: Contents) -> Definition {
+    Definition::new(Declaration::new(symbol, Name::new("_arm64_padding"), Vec::new()), contents)
+}
+
+fn shorten(objects: &[Object], layout: &Layout<'_>) -> Vec<Object> {
+    let mut all = Vec::with_capacity(objects.len());
+    for object in objects {
+        let mut batches = Vec::with_capacity(object.batches().len());
+        for batch in object.batches() {
+            let mut definitions = Vec::with_capacity(batch.definitions().len());
+            for definition in batch.definitions() {
+                definitions.push(shortened(definition, layout));
+            }
+            batches.push(Batch::new(definitions));
+        }
+        all.push(Object::from_batches(batches, object.imports().to_vec()));
+    }
+    all
+}
+
+fn shortened(definition: &Definition, layout: &Layout<'_>) -> Definition {
+    let code = match definition.contents() {
+        Contents::Code(code) if !code.relocations().is_empty() => code,
+        _ => return definition.clone(),
+    };
+    if layout.find(definition.symbol()).is_none() {
+        return definition.clone();
+    }
+    let own = layout.address(definition.symbol());
+    let mut bytes = code.bytes().to_vec();
+    for it in code.relocations() {
+        let target = match it.target() {
+            Symbol::Marker(_) => layout.address(it.target()),
+            other => match layout.find(other) {
+                Some(_) => layout.address(other),
+                None => continue,
+            },
+        };
+        if let Field::WordLow = it.field() {
+            shorten_one(&mut bytes, it.offset() as usize, own, target);
+        }
+    }
+    Definition::new(definition.declaration().clone(), Contents::Code(Code::new(bytes, code.relocations().to_vec())))
+}
+
+fn word(bytes: &[u8], at: usize) -> u32 {
+    if at + 4 > bytes.len() {
+        return 0;
+    }
+    bytes[at] as u32 | (bytes[at + 1] as u32) << 8 | (bytes[at + 2] as u32) << 16 | (bytes[at + 3] as u32) << 24
+}
+
+fn put(bytes: &mut [u8], at: usize, word: u32) {
+    bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+}
+
+/// `at` is where the word is, in code that starts at `base`. It holds how far back the code is that reads it. What isn't one
+/// of the translator's forms stays as it is.
+fn shorten_one(bytes: &mut Vec<u8>, at: usize, base: u64, target: u64) {
+    let back = word(bytes, at) as usize;
+    if back < 12 || back > at || back % 4 != 0 {
+        return;
+    }
+    let from = at - back;
+    let d = word(bytes, from) & 31;
+    let is_ours = word(bytes, from) == 0x1000_0000 | (back as u32 >> 2) << 5 | d // adr d, word
+        && word(bytes, from + 4) == 0xb980_000f | d << 5 // ldrsw x15, [d]
+        && word(bytes, from + 8) == 0x8b0f_0000 | d << 5 | d; // add d, d, x15
+    if !is_ours {
+        return;
+    }
+    let distance = |at: usize| target.wrapping_sub(base.wrapping_add(at as u64)) as i64;
+    let reaches = |distance: i64| distance % 4 == 0 && distance >= -(1 << 27) && distance < 1 << 27;
+    let in_words = |distance: i64| (distance >> 2) as u32 & 0x3ff_ffff;
+
+    let next = word(bytes, from + 12);
+    if d == 17 && next == 0xd61f_0220 {
+        // br x17
+        if reaches(distance(from)) {
+            put(bytes, from, 0x1400_0000 | in_words(distance(from)));
+        }
+    } else if d == 17 && next == 0xd63f_0220 {
+        // blr x17, whose place counts, as the callee returns to what follows it
+        if reaches(distance(from + 12)) {
+            for k in 0..3 {
+                put(bytes, from + 4 * k, NOTHING);
+            }
+            put(bytes, from + 12, 0x9400_0000 | in_words(distance(from + 12)));
+        }
+    } else {
+        let pages = (target >> 12).wrapping_sub(base.wrapping_add(from as u64) >> 12) as i64;
+        if pages >= -(1 << 20) && pages < 1 << 20 {
+            let pages = pages as u32;
+            put(bytes, from, 0x9000_0000 | (pages & 3) << 29 | (pages >> 2 & 0x7ffff) << 5 | d); // adrp
+            put(bytes, from + 4, 0x9100_0000 | ((target & 0xfff) as u32) << 10 | d << 5 | d); // add
+            put(bytes, from + 8, NOTHING);
+        }
+    }
+}
+
+/// `nop`.
+const NOTHING: u32 = 0xd503_201f;

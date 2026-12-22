@@ -188,6 +188,8 @@ convert:
         mov     [rsp+0x20], r13             # lpMultiByteStr
         mov     rax, [rsp+0x48+0x08+F_LIMIT]
         sub     rax, r13
+        cmp     rax, 1
+        jle     2f                          # full: with no room, Windows would only say how much it needs
         mov     [rsp+0x28], rax             # cbMultiByte
         mov     qword ptr [rsp+0x30], 0     # lpDefaultChar
         mov     qword ptr [rsp+0x38], 0     # lpUsedDefaultChar
@@ -197,6 +199,9 @@ convert:
         mov     byte ptr [r13], 0
         mov     eax, 1
 1:      add     r13, rax
+        add     rsp, 0x48
+        ret
+2:      mov     byte ptr [r13], 0           # all that follow share this one
         add     rsp, 0x48
         ret
 

@@ -10,10 +10,10 @@
 #![total]
 #![never_panics]
 
-mod classes;
+pub mod classes;
 mod code;
-mod plan;
-mod pointers;
+pub mod plan;
+pub mod pointers;
 
 use base::{ItemId, Name};
 pub use code::{RED_ZONE_BYTES, bound_floats};
@@ -104,7 +104,7 @@ pub fn add(objects: Vec<Object>, limits: CompilationConfig) -> Result<Vec<Object
     Ok(linked)
 }
 
-fn declare_functions(objects: &[Object], crossings: &[Crossing]) -> Vec<Declaration> {
+pub fn declare_functions(objects: &[Object], crossings: &[Crossing]) -> Vec<Declaration> {
     let (mut wanted, mut found) = (HashSet::new(), Vec::new());
     for crossing in crossings {
         wanted.insert(crossing.function());
@@ -143,14 +143,14 @@ fn adapter_id(crossing: &Crossing) -> ItemId {
     foreign_id(foreign::adapter_name(crossing.name().as_str()).as_str())
 }
 
-fn imported_name(crossing: &Crossing) -> Option<&Name> {
+pub fn imported_name(crossing: &Crossing) -> Option<&Name> {
     match crossing.role() {
         Role::Import | Role::ShimImport => crossing.symbol(),
         Role::CallOfPointer | Role::Entry | Role::ThreadEnd => None,
     }
 }
 
-fn crossings(objects: &[Object]) -> Vec<Crossing> {
+pub fn crossings(objects: &[Object]) -> Vec<Crossing> {
     let mut found = Vec::new();
     for definition in definitions(objects) {
         if let Symbol::Static(id) = definition.symbol()
@@ -166,7 +166,7 @@ fn crossings(objects: &[Object]) -> Vec<Crossing> {
 }
 
 /// A type's or an impl's declaration is the interface of its recipe.
-fn declared_items(objects: &[Object], limits: CompilationConfig) -> ItemMap {
+pub fn declared_items(objects: &[Object], limits: CompilationConfig) -> ItemMap {
     let mut items = ItemMap::new(limits);
     for definition in definitions(objects) {
         let interface = definition.declaration().interface();

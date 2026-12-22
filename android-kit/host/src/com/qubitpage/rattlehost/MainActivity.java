@@ -47,6 +47,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        // Android 16 no longer calls onBackPressed.
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::back);
+        }
         showConsole();
         start();
     }
@@ -221,7 +225,11 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (web != null && web.canGoBack()) web.goBack(); else super.onBackPressed();
+        back();
+    }
+
+    private void back() {
+        if (web != null && web.canGoBack()) web.goBack(); else moveTaskToBack(true);
     }
 
     @Override

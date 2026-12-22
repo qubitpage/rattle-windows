@@ -22,6 +22,9 @@ $p.Refresh(); Say 'web_server: 8 visitors at once, 3,200 visits, less than 150 M
 $p=Start-Process "$Folder\guide2.exe" -PassThru -NoNewWindow; Start-Sleep 1; Say 'guide: server' ((New-Object Net.WebClient).DownloadString('http://127.0.0.1:8080/') -eq 'hello'); $p.Kill()
 $p=Start-Process "$Folder\clicks.exe" --auto -PassThru -Wait; Say 'clicks: window, 3 clicks, timer' ($p.ExitCode -eq 3)
 $p=Start-Process "$Folder\notes.exe" --auto -PassThru -Wait -WorkingDirectory $w; Say 'notes: text box, button, file' ($p.ExitCode -eq 0 -and [IO.File]::ReadAllText("$w\notes.txt") -eq 'typed by a test: ăîșț €')
+$o=& "$Folder\with_c.exe"; Say 'with_c: a DLL in C that calls back' (($o -join '|') -eq '[21, 31, 12, 45, 65, 7, 88, 98]|8 numbers, 45.875 on average, 98 the largest') ($o -join ' ')
+$o=@(& "$Folder\enum_windows.exe"); Say 'enum_windows: Windows calls back' ($LASTEXITCODE -eq 0 -and $o[0] -match 'windows') "$($o[0])"
+$o=& "$PSScriptRoot\paths.ps1" -Program "$Folder\paths.exe"; $t=$o -join '|'; Say 'paths: none leads out of the folder, and links are kept apart' (($o|?{$_ -match '^(hidden dots|stream|share //)' -and $_ -notmatch 'error'}).Count -eq 0 -and $t -match 'inside/link link: true' -and $t -match 'inside/folder link: false, folder: true' -and $t -match 'remove inside: true\|inside is left: false\|outside/keep.txt is left: true\|kept: True')
 $q=Start-Process "$Folder\soak.exe" $Seconds -PassThru -NoNewWindow -RedirectStandardOutput "$w\soak.txt"; $null=$q.Handle; $m=@()
 while(-not $q.WaitForExit([int]($Seconds*1000/8))){ $q.Refresh(); $m+="$([int]($q.PrivateMemorySize64/1MB))MB/$([int]($q.VirtualMemorySize64/1MB))v/$($q.HandleCount)h/$($q.Threads.Count)t" }
 Say 'soak' ($q.ExitCode -eq 0) "$(Get-Content "$w\soak.txt" -Raw) $($m -join ' ')"

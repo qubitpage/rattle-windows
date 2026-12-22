@@ -1,0 +1,72 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! What lets a Windows program call the functions of DLLs, and lets them call it back.
+//!
+//! An import is a jump through the import address table, which Windows fills in as the program starts. C runs on the thread's
+//! Windows stack, and a callback goes on where the thread's Rattle stack was. So only a thread that Rattle started can call
+//! back. The program ends by `ExitProcess`, so that DLLs, and with them C's own streams, get to finish.
+
+use crate::other::{call_foreign, from_foreign};
+use crate::windows_code;
+use assembler::Instruction::{JumpIndirect, Lea, Mov, Store};
+use assembler::Register::{R11, R12, R13, Rax, Rbx, Rcx, Rdi, Rsp};
+use assembler::RelativeOp::{Call, Jump, LoadAddress};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Address, Assembler, Width};
+use base::Name;
+use object::{Code, Contents, Declaration, Definition, Marker, Runtime, Symbol};
+
+/// The import address table starts this far into the runtime's cell.
+const CELL_BYTES: i32 = 16;
+
+fn define(declaration: Declaration, code: Code) -> Definition {
+    Definition::new(declaration, Contents::Code(code))
+}
+
+/// The function that C knows, for a body of `other`.
+pub fn veneer(body: Symbol) -> Code {
+    let mut asm = Assembler::new();
+    asm.refer(LoadAddress(Rax), body);
+    asm.refer(LoadAddress(R11), Symbol::Marker(Marker::LocalsEnd));
+    asm.refer(Jump, from_foreign().symbol());
+    asm.finish_short()
+}
+
+/// The routines, and a jump for each import. `slots` has each one's place in the import address table, in words.
+pub fn definitions(slots: &[(Name, u64)]) -> Vec<Definition> {
+    let mut asm = Assembler::new();
+    asm.refer(LoadAddress(Rcx), Symbol::Marker(Marker::LocalsEnd));
+    asm.append(&Code::new(windows_code::CALL_FOREIGN.to_vec(), Vec::new()));
+    let mut all = vec![
+        define(call_foreign(), asm.finish_short()),
+        define(from_foreign(), Code::new(windows_code::FROM_FOREIGN.to_vec(), Vec::new())),
+    ];
+    for (name, slot) in slots {
+        all.push(define(Declaration::foreign(name.as_str()), import(*slot)));
+    }
+    all
+}
+
+fn import(slot: u64) -> Code {
+    let mut asm = Assembler::new();
+    asm.refer(LoadAddress(Rax), Symbol::Marker(Marker::LocalsEnd));
+    asm.emit(Mov(Rax, Mem(Address { base: Rax, offset: CELL_BYTES + 8 * slot as i32 })));
+    asm.emit(JumpIndirect(Rax));
+    asm.finish_short()
+}
+
+/// The routine that ends the process, with the status in `rdi`.
+pub fn exit(slot: u64) -> Code {
+    let mut asm = Assembler::new();
+    let at = |offset: i32| Address { base: Rsp, offset };
+    asm.emit(Lea(Rsp, at(-40)));
+    asm.emit(Store(Width::Bits64, at(0), Rdi));
+    asm.refer(LoadAddress(Rax), Symbol::Marker(Marker::LocalsEnd));
+    asm.emit(Mov(R12, Mem(Address { base: Rax, offset: CELL_BYTES + 8 * slot as i32 })));
+    asm.emit(Mov(R13, Reg(Rsp)));
+    asm.emit(Mov(Rbx, Imm(4)));
+    asm.refer(Call, call_foreign().symbol());
+    asm.refer(Jump, Symbol::Runtime(Runtime::Panic));
+    asm.finish_short()
+}

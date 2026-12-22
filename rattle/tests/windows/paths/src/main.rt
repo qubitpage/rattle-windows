@@ -1,0 +1,47 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a program does with paths that could lead it out of its folder on Windows. `paths.ps1` makes the folders and
+//! their junctions, runs this and looks at what is left.
+
+#![dialect(Rust)]
+#![targets("x86_64-windows")]
+
+use std::fs;
+use std::path::{Component, Path};
+
+fn show(what: &str, name: &str) {
+    let refused_by_program = Path::new(name).components().any(|part| part == Component::ParentDir);
+    match fs::read_to_string(name) {
+        Ok(text) => println!("{} {} -> read {:?}, sees '..': {}", what, name, text.trim_end(), refused_by_program),
+        Err(error) => println!("{} {} -> error {:?}, sees '..': {}", what, name, error.raw_os_error(), refused_by_program),
+    }
+}
+
+fn main() {
+    // Plain names, and what Linux means by them.
+    show("plain", "inside/file.txt");
+    show("backslash", "inside\\file.txt");
+    show("dots", "inside/../secret.txt");
+    show("dot names", "inside/a..b.txt");
+    // A program can't see these '..', so they are refused.
+    show("hidden dots", "inside\\..\\secret.txt");
+    show("hidden dots", "inside/..\\secret.txt");
+    show("hidden dots", "inside/x\\../secret.txt");
+    show("hidden dots", "..\\secret.txt");
+    // A hidden stream of a file, a drive in the middle, and another computer.
+    show("stream", "inside/file.txt:more");
+    show("stream", "inside/file.txt::$DATA");
+    show("share", "//localhost/c$/Windows/win.ini");
+    show("share", "\\\\localhost\\c$\\Windows\\win.ini");
+    // Links.
+    for name in ["inside/link", "inside/folder"] {
+        match fs::symlink_metadata(name) {
+            Ok(about) => println!("{} link: {}, folder: {}", name, about.is_symlink(), about.is_dir()),
+            Err(error) => println!("{} {:?}", name, error.raw_os_error()),
+        }
+    }
+    println!("remove inside: {}", fs::remove_dir_all("inside").is_ok());
+    println!("inside is left: {}", Path::new("inside").exists());
+    println!("outside/keep.txt is left: {}", Path::new("outside/keep.txt").exists());
+}

@@ -22,16 +22,16 @@ pub enum Class {
 /// All that the two conventions ask about a type.
 #[derive(Clone, Copy)]
 pub struct Value {
-    pub(crate) size: u64,
-    pub(crate) align: u64,
+    pub size: u64,
+    pub align: u64,
     /// They mean nothing for a value that is too large for registers.
-    pub(crate) classes: (Class, Class),
+    pub classes: (Class, Class),
     /// It is a float itself, and not a struct of one.
-    pub(crate) is_float: bool,
-    pub(crate) is_signed: bool,
-    pub(crate) is_bool: bool,
+    pub is_float: bool,
+    pub is_signed: bool,
+    pub is_bool: bool,
     /// It is a slice's address, which C may leave null if the slice is empty.
-    pub(crate) starts_slice: bool,
+    pub starts_slice: bool,
 }
 
 impl Value {
@@ -117,7 +117,7 @@ impl Value {
 }
 
 #[partial]
-fn layout_of(types: &mut Types<'_>, ty: Concrete) -> Option<Layout> {
+pub fn layout_of(types: &mut Types<'_>, ty: Concrete) -> Option<Layout> {
     if !types.owns(ty) {
         return None;
     }
@@ -131,7 +131,7 @@ fn merge(old: Class, new: Class) -> Class {
     }
 }
 
-fn add_fields(shape: &Shape, start: u64, out: &mut Vec<(u64, Concrete)>) -> Option<()> {
+pub fn add_fields(shape: &Shape, start: u64, out: &mut Vec<(u64, Concrete)>) -> Option<()> {
     'variants: for variant in 0..shape.variant_count() {
         'fields: for index in 0..shape.field_count(variant)? {
             let (offset, ty) = shape.field(variant, index)?;
@@ -141,7 +141,7 @@ fn add_fields(shape: &Shape, start: u64, out: &mut Vec<(u64, Concrete)>) -> Opti
     Some(())
 }
 
-fn is_float(view: View) -> bool {
+pub fn is_float(view: View) -> bool {
     matches!(view, View::Scalar(Ty::Float(_) | Ty::MaybeNan(_)))
 }
 

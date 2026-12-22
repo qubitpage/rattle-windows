@@ -18,6 +18,8 @@
 #![targets("x86_64-linux")]
 #![total]
 
+pub mod arm64;
+mod arm64_code;
 mod boundary;
 mod elf;
 mod enter;
@@ -30,12 +32,12 @@ mod table;
 use base::Name;
 pub use boundary::{Boundary, ExportError};
 pub use image::Image;
-pub use routines::{entry, library_runtime, runtime};
+pub use routines::{arm64_runtime, entry, library_runtime, runtime};
 pub use table::imports;
 
 #[derive(Debug, Drop)]
 pub enum Error {
-    /// The image isn't an ELF executable for x86-64.
+    /// The image isn't an ELF executable for x86-64 or ARM64.
     Malformed,
     /// The image wasn't linked with the output of [`imports`], or already holds a program.
     NoImports,

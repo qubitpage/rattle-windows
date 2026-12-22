@@ -1,0 +1,141 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! The DLLs that a Windows program imports functions from, as `--dll` gives them.
+//!
+//! One is `NAME.dll:function,function`, for a DLL that isn't at hand, or else a file: the DLL itself, or a `.def` file, which
+//! lists the name after `LIBRARY` and the functions after `EXPORTS`.
+
+use cli::disk;
+use base::Name;
+use std::collections::BTreeSet;
+
+/// A DLL's name, and all the functions that it is said to have.
+#[derive(Drop)]
+pub struct Dll {
+    name: String,
+    functions: BTreeSet<String>,
+}
+
+pub fn read(argument: &str) -> Result<Dll, String> {
+    if let Some((name, list)) = argument.split_once(".dll:") {
+        let functions = list.split(',').filter(|it| !it.is_empty()).map(|it| String::from(it)).collect();
+        return Ok(Dll { name: format!("{}.dll", file_name(name)), functions });
+    }
+    let bytes = disk::read(argument)?;
+    if bytes.starts_with(b"MZ") {
+        let functions = exports(&bytes).ok_or_else(|| format!("error: `{argument}` isn't a DLL for x86-64 with a list of exports"))?;
+        return Ok(Dll { name: String::from(file_name(argument)), functions });
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| format!("error: `{argument}` is neither a DLL nor a `.def` file"))?;
+    definitions(argument, text)
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// Each DLL that some import comes from, with those functions, and each function's slot in the import address table.
+pub fn choose(dlls: &[Dll], imported: &[Name]) -> Result<(Vec<(String, Vec<Name>)>, Vec<(Name, u64)>), String> {
+    let mut wanted: BTreeSet<&str> = BTreeSet::new();
+    for name in imported {
+        wanted.insert(name.as_str());
+    }
+    let (mut chosen, mut slots, mut slot) = (Vec::new(), Vec::new(), other_targets::first_own_slot());
+    for dll in dlls {
+        let mut functions = Vec::new();
+        for name in wanted.iter() {
+            if dll.functions.contains(*name) {
+                functions.push(Name::new(name));
+                slots.push((Name::new(name), slot));
+                slot += 1;
+            }
+        }
+        for name in &functions {
+            wanted.remove(name.as_str());
+        }
+        if !functions.is_empty() {
+            // A null ends each DLL's run.
+            slot += 1;
+            chosen.push((dll.name.clone(), functions));
+        }
+    }
+    match wanted.first() {
+        Some(name) => Err(format!("error: the program calls `{name}`, and no `--dll` has it")),
+        None => Ok((chosen, slots)),
+    }
+}
+
+fn definitions(path: &str, text: &str) -> Result<Dll, String> {
+    let (mut name, mut functions, mut is_list) = (None, BTreeSet::new(), false);
+    for line in text.lines() {
+        let line = line.split(';').next().unwrap_or("").trim();
+        let mut words = line.split_whitespace();
+        let Some(first) = words.next() else { continue };
+        if first.eq_ignore_ascii_case("LIBRARY") {
+            name = words.next().map(|it| String::from(it.trim_matches('"')));
+        } else if first.eq_ignore_ascii_case("EXPORTS") {
+            is_list = true;
+            if let Some(function) = words.next() {
+                functions.insert(exported(function));
+            }
+        } else if is_list && !line.contains(" DATA") {
+            functions.insert(exported(first));
+        }
+    }
+    let Some(mut name) = name else {
+        return Err(format!("error: `{path}` has no `LIBRARY` line with the DLL's name"));
+    };
+    if !name.contains('.') {
+        name.push_str(".dll");
+    }
+    Ok(Dll { name, functions })
+}
+
+/// The name that others import, of `name=internal`.
+fn exported(word: &str) -> String {
+    String::from(word.split('=').next().unwrap_or(word).trim_matches('"'))
+}
+
+fn number(bytes: &[u8], at: usize, width: usize) -> Option<usize> {
+    let mut value = 0usize;
+    for byte in bytes.get(at..at.checked_add(width)?)?.iter().rev() {
+        value = value << 8 | *byte as usize;
+    }
+    Some(value)
+}
+
+const DIRECTORIES: usize = 112;
+
+/// The names in the export table of a DLL for x86-64.
+fn exports(file: &[u8]) -> Option<BTreeSet<String>> {
+    let header = number(file, 0x3c, 4)?;
+    if number(file, header, 4)? != 0x4550 || number(file, header + 4, 2)? != 0x8664 {
+        return None;
+    }
+    let optional = header + 24;
+    let (sections, count) = (optional + number(file, header + 20, 2)?, number(file, header + 6, 2)?);
+    // Where in the file an address of the loaded image is.
+    let place = |address: usize| -> Option<usize> {
+        for index in 0..count {
+            let at = sections + 40 * index;
+            let (start, size) = (number(file, at + 12, 4)?, number(file, at + 16, 4)?);
+            if address >= start && address < start + size {
+                return Some(address - start + number(file, at + 20, 4)?);
+            }
+        }
+        None
+    };
+    let table = place(number(file, optional + DIRECTORIES, 4)?)?;
+    let (names, many) = (place(number(file, table + 32, 4)?)?, number(file, table + 24, 4)?);
+    let mut found = BTreeSet::new();
+    for index in 0..many.min(1 << 20) {
+        let start = place(number(file, names + 4 * index, 4)?)?;
+        let rest = file.get(start..)?;
+        let text = rest.get(..rest.iter().position(|it| *it == 0)?)?;
+        if let Ok(name) = std::str::from_utf8(text) {
+            found.insert(String::from(name));
+        }
+    }
+    Some(found)
+}

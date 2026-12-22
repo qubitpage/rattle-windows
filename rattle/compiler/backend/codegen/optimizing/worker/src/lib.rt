@@ -59,6 +59,11 @@ impl Worker {
         self.profile = profile;
     }
 
+    /// Keeps to vectors of 128 bits, which are all that ARM64 has.
+    pub fn keep_to_128_bits(&mut self) {
+        self.options.doubles = false;
+    }
+
     /// What the first of them follows.
     pub fn profile_of(workers: &[Worker]) -> Arc<Profile> {
         match workers.first() {

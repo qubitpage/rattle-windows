@@ -1,0 +1,92 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! Compiles the MIR that `verdict --mir` wrote, for any target.
+//!
+//! The verdict is about just this MIR: the program meets its contract and has no undefined behavior, on any run of the
+//! language's model. No theorem covers what this step does with it, or the runtime. It is trusted that the file is the one that
+//! a verdict wrote, as with an executable.
+
+use crate::{bodies, config};
+use base::ItemId;
+use cli::arguments::Arguments;
+use cli::mir_file::MirFile;
+use cli::{disk, stored};
+use mir::{BodyBuf, Function, Generics, List, PackedFunction};
+use mir_library::{Bodies, Declared, Defined, Hint, Source};
+use pool::Pool;
+use std::collections::HashMap;
+
+#[never_panics]
+#[unconfined]
+pub fn compile(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
+    let [path] = arguments.inputs.as_slice() else {
+        return Err(String::from("error: `compile` takes one file, which `verdict --mir` wrote"));
+    };
+    let Ok(file) = encoding::from_bytes::<MirFile>(&disk::read(path)?) else {
+        return Err(format!("error: `{path}` isn't a file of MIR that this compiler's `verdict --mir` wrote"));
+    };
+    let ((limits, main), (crates, hints)) = file;
+    if main != ItemId::root(arguments.crate_name).child("main") {
+        return Err(format!("error: the verdict is for another program than `{}`", arguments.crate_name));
+    }
+    if !limits.is_same(arguments.limits) {
+        return Err(String::from("error: the verdict is for other limits, so give `compile` the same `--max-..` options"));
+    }
+
+    // Only what the attributes ask for is taken from the hints, and each body from the verdict.
+    let mut marks = HashMap::new();
+    if let Ok(all) = encoding::list_from_bytes::<Bodies>(hints.to_vec().as_slice()) {
+        for bodies in &all {
+            for it in bodies.functions() {
+                if let Some(source) = &it.source {
+                    marks.insert(it.id, source.summary.hint);
+                }
+            }
+        }
+    }
+
+    let mut all = Vec::new();
+    for unit in crates.as_slice() {
+        let (mut functions, mut declarations) = (Vec::new(), Vec::new());
+        for it in unit.functions() {
+            let hint = marks.get(&it.id()).copied().unwrap_or(Hint::UNMARKED);
+            functions.push(Defined {
+                id: it.id(),
+                name: it.name().clone(),
+                header: Some(without_body(it.item(), it.id() == main)),
+                source: Some(Source::new(it.item().clone(), hint)),
+            });
+        }
+        for it in unit.declarations() {
+            declarations.push(Declared { id: it.id(), name: it.name().clone(), declaration: it.item().clone() });
+        }
+        all.push(Bodies::new(functions, declarations, Vec::new()));
+    }
+
+    let object = bodies::whole_object(arguments, all, config::of(arguments), pool)?;
+    target_steps::link_inputs(arguments, vec![stored::Input::Loaded(object)], &[], pool)?;
+    disk::note(
+        "if `verdict` wrote this file, its proof covers the program down to this MIR; no theorem covers how it was compiled here, or the runtime",
+    )
+}
+
+/// What the other functions need to know of one. A verdict's file has only the whole ones, with the terms that their bodies use
+/// among those of their types. The runtime expects `main`'s with none.
+#[never_panics]
+fn without_body(function: &PackedFunction, is_main: bool) -> PackedFunction {
+    let (whole, body) = (function.get(), BodyBuf::new());
+    let generics = if is_main && whole.generics.parameter_count == 0 {
+        Generics { parameter_count: 0, terms: List::empty() }
+    } else {
+        whole.generics
+    };
+    PackedFunction::new(&Function {
+        generics,
+        parameters: whole.parameters,
+        result: whole.result,
+        variables: List::empty(),
+        entry: whole.entry,
+        body: body.as_body(),
+    })
+}

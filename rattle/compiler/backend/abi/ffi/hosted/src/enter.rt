@@ -82,6 +82,18 @@ pub fn define_drop_locals(destroy_all: Option<ItemId>) -> Definition {
     define(drop_locals(), asm.finish_short())
 }
 
+/// The same where the function is Rattle's own, which takes a call like any other.
+pub fn define_drop_locals_in_place(destroy_all: Option<Symbol>) -> Definition {
+    let mut asm = Assembler::new();
+    if let Some(symbol) = destroy_all {
+        asm.refer(LoadAddress(R11), symbol);
+        asm.refer(Jump, adapters::enter().symbol());
+    } else {
+        asm.emit(Ret);
+    }
+    define(drop_locals(), asm.finish_short())
+}
+
 /// Lets calls in from now on. This needs a spare word at `rsp`.
 pub fn create_key(asm: &mut Assembler)
     ensures settles { SettlesWithin asm.old asm.new 1024 }

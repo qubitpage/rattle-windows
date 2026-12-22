@@ -8,6 +8,7 @@
 
 ghost { from Rattle.assembler.specs.Labels use IsMade, SettlesWithin };
 
+use crate::arm64;
 use crate::boundary::LIBC;
 use crate::enter;
 use assembler::AluOp::{Add, Cmp, Sub};
@@ -101,10 +102,11 @@ fn convert(
 }
 
 /// Defines the symbol by which the join finds an export, as a jump to its entry.
-pub fn export(name: &str, entry: ItemId) -> Definition {
+pub fn export(name: &str, entry: ItemId, is_arm64: bool) -> Definition {
+    let target = Symbol::Function(entry);
     define(
         routine(&export_symbol(name)),
-        jump_to(Symbol::Function(entry)),
+        if is_arm64 { arm64::jump_to(target) } else { jump_to(target) },
     )
 }
 
@@ -122,6 +124,89 @@ pub fn stub(name: &str, distance: u64) -> Definition {
     asm.emit(adapters::bound_floats());
     asm.emit(JumpIndirect(R11));
     define(Declaration::foreign(name), asm.finish_short())
+}
+
+/// [`runtime`] and [`library_runtime`] for ARM64: the x86-64 code, which the link translates, and what is ARM64 code already.
+/// `standalone` starts by `start_hosted`, and `destroy_all` is Rattle's.
+pub fn arm64_runtime(
+    standalone: &[Object],
+    main: Option<Declaration>,
+    config: RuntimeConfig,
+    reserve: i32,
+    destroy_all: Option<Declaration>,
+) -> (Vec<Object>, Object) {
+    let is_library = main.is_none();
+    let entry_code = match &main {
+        Some(main) => run_main_and_settle(main.symbol()),
+        None => start_library(config),
+    };
+    let (mut hosted, mut native) = (Vec::new(), Vec::new());
+    for definition in enter::definitions(reserve) {
+        if definition.symbol() == routine("_end_thread").symbol() {
+            // libc calls this one.
+            native.push(define(definition.declaration().clone(), arm64::libc_veneer(routine("end of a thread").symbol())));
+            hosted.push(Definition::new(routine("end of a thread"), definition.contents().clone()));
+        } else {
+            hosted.push(definition);
+        }
+    }
+    hosted.push(enter::define_drop_locals_in_place(destroy_all.as_ref().map(|it| it.symbol())));
+    hosted.push(define(entry(), entry_code));
+    hosted.push(define(routine("start of a thread"), run_child_alone(reserve)));
+    native.push(define(routine("_run_child"), arm64::libc_veneer(routine("start of a thread").symbol())));
+
+    let mut objects = Vec::new();
+    for object in standalone {
+        let mut kept = Vec::new();
+        for batch in object.batches() {
+            for definition in batch.definitions() {
+                let symbol = definition.symbol();
+                if symbol == Symbol::Runtime(Runtime::Spawn) {
+                    hosted.push(define(definition.declaration().clone(), spawn_apart(reserve)));
+                } else if symbol == system_call("exit_group") {
+                    hosted.push(define(definition.declaration().clone(), jump_to(Symbol::Function(foreign_id("exit")))));
+                } else if is_library && symbol == Symbol::Runtime(Runtime::Start) {
+                    native.push(define(definition.declaration().clone(), arm64::libc_veneer(entry().symbol())));
+                } else {
+                    kept.push(definition.clone());
+                }
+            }
+        }
+        objects.push(Object::new(kept, object.imports().to_vec()));
+    }
+
+    let mut imports = vec![routine("_run_child"), routine("_end_thread"), arm64::settle()];
+    imports.extend(main);
+    imports.extend(destroy_all);
+    for name in LIBC {
+        imports.push(Declaration::foreign(name));
+    }
+    objects.push(arm64::redirect(&Object::new(hosted, imports)));
+    (objects, Object::new(native, vec![
+        entry(),
+        routine("end of a thread"),
+        routine("start of a thread"),
+        routine("_from_libc"),
+    ]))
+}
+
+/// The same as `run_main`, with C's stack pointer out of our stack's way.
+fn run_main_and_settle(main: Symbol) -> Code {
+    let mut asm = Assembler::new();
+    open_frame(&mut asm);
+    enter::create_key(&mut asm);
+    enter::push_record(&mut asm);
+    asm.refer(Call, arm64::settle().symbol());
+    asm.refer(Call, main);
+    asm.emit(Mov(Rdi, Reg(Rax)));
+    call_libc(&mut asm, "exit");
+    asm.finish_short()
+}
+
+fn run_child_alone(reserve: i32) -> Code {
+    let mut asm = Assembler::new();
+    run_child(&mut asm, reserve);
+    asm.finish_short()
 }
 
 fn replacement(symbol: Symbol, is_library: bool, reserve: i32) -> Option<Code> {
@@ -205,6 +290,42 @@ fn spawn(reserve: i32) -> Code {
 
     asm.bind(child);
     run_child(&mut asm, reserve);
+    asm.finish_short()
+}
+
+/// The same, where libc gets another function for the child.
+fn spawn_apart(reserve: i32) -> Code {
+    let mut asm = Assembler::new();
+    let failed = asm.new_label();
+    let to_failed = failed.label();
+
+    open_frame(&mut asm);
+    asm.emit(Mov(R12, Reg(Rdi)));
+    asm.emit(Mov(R14, Reg(Rsi)));
+
+    runtime::load_stack_size(&mut asm, Rsi);
+    asm.emit(Alu(Cmp, Rdx, Imm(0)));
+    asm.emit(Cmov(Condition::NotEqual, Rsi, Rdx));
+    runtime::find_region_size(&mut asm, reserve);
+    asm.emit(Mov(R13, Reg(Rsi)));
+    map_region(&mut asm, to_failed);
+
+    // The child finds its entry, its argument and the size at the start of its region.
+    asm.emit(Store(Width::Bits64, at(Rbx, 0), R12));
+    asm.emit(Store(Width::Bits64, at(Rbx, 8), R14));
+    asm.emit(Store(Width::Bits64, at(Rbx, 16), R13));
+
+    asm.emit(Mov(Rdi, Reg(Rsp)));
+    asm.emit(Mov(Rsi, Imm(0)));
+    asm.refer(LoadAddress(Rdx), routine("_run_child").symbol());
+    asm.emit(Mov(Rcx, Reg(Rbx)));
+    call_libc(&mut asm, "pthread_create");
+    unmap_if_failed(&mut asm, to_failed);
+    return_from_frame(&mut asm, 1);
+
+    asm.bind(failed);
+    return_from_frame(&mut asm, 0);
+
     asm.finish_short()
 }
 

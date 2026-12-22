@@ -11,6 +11,8 @@ const A: u32 = 18;
 const B: u32 = 19;
 const C: u32 = 20;
 const D: u32 = 21;
+/// What an operand in memory is loaded into.
+const M: u32 = 23;
 
 const MOVE: u32 = 0x4ea0_1c00;
 const AND: u32 = 0x4e20_1c00;
@@ -20,7 +22,7 @@ const XOR: u32 = 0x6e20_1c00;
 const PICK: u32 = 0x6e60_1c00;
 
 impl Emitter {
-    fn vector_copy(&mut self, d: u32, n: u32) {
+    pub(crate) fn vector_copy(&mut self, d: u32, n: u32) {
         if d != n {
             self.three(MOVE, d, n, n);
         }
@@ -40,29 +42,48 @@ impl Emitter {
         self.put(0x4e00_0c00 | (1 << size) << 16 | 17 << 5 | d);
     }
 
+    /// Writes a scalar operation, whose result x86 puts in the lowest lane, with the rest of `first` above it. Only the
+    /// optimizing generator counts on that rest, and only above singles.
+    pub(crate) fn scalar(&mut self, is_double: bool, d: u8, first: u8, write: impl FnOnce(&mut Emitter, u32)) {
+        if is_double || !self.is_exact {
+            write(self, d as u32);
+            return;
+        }
+        write(self, B);
+        self.vector_copy(d as u32, first as u32);
+        self.put(0x6e04_0400 | B << 5 | d as u32); // ins d.s[0], v19.s[0]
+    }
+
     pub(crate) fn lanes(&mut self, inst: &Inst) -> Result<(), String> {
         match *inst {
             Inst::LoadFloat(width, v, a) => self.load_vector(width, a, v as u32),
             Inst::MoveVector(d, n) => self.vector_copy(d as u32, n as u32),
             Inst::Float(op, is_double, d, left, right) => {
                 let m = self.vector(if is_double { 8 } else { 4 }, right, A);
-                let (kind, d, n) = ((is_double as u32) << 22, d as u32, left as u32);
-                match op {
-                    0 => self.three(0x1e20_2800 | kind, d, n, m),
-                    1 => self.three(0x1e20_3800 | kind, d, n, m),
-                    2 => self.three(0x1e20_0800 | kind, d, n, m),
-                    3 => self.three(0x1e20_1800 | kind, d, n, m),
-                    _ => self.two(0x1e21_c000 | kind, d, m),
-                }
+                let (kind, n) = ((is_double as u32) << 22, left as u32);
+                self.scalar(is_double, d, left, |it, d| match op {
+                    0 => it.three(0x1e20_2800 | kind, d, n, m),
+                    1 => it.three(0x1e20_3800 | kind, d, n, m),
+                    2 => it.three(0x1e20_0800 | kind, d, n, m),
+                    3 => it.three(0x1e20_1800 | kind, d, n, m),
+                    _ => it.two(0x1e21_c000 | kind, d, m),
+                });
             }
-            Inst::Round(how, is_double, d, n) => {
+            Inst::Round(how, is_double, d, first, from) => {
+                let n = self.vector(if is_double { 8 } else { 4 }, from, A);
                 let op = [0x1e24_4000, 0x1e25_4000, 0x1e24_c000, 0x1e25_c000][how as usize & 3];
-                self.two(op | (is_double as u32) << 22, d as u32, n as u32);
+                self.scalar(is_double, d, first, |it, d| it.two(op | (is_double as u32) << 22, d, n));
             }
             Inst::MulAdd(is_double, sum, a, b) => {
                 let m = self.vector(if is_double { 8 } else { 4 }, b, A);
-                let sum = sum as u32;
-                self.put(0x1f00_0000 | (is_double as u32) << 22 | m << 16 | sum << 10 | (a as u32) << 5 | sum);
+                let op = 0x1f00_0000 | (is_double as u32) << 22 | m << 16 | (sum as u32) << 10 | (a as u32) << 5;
+                self.scalar(is_double, sum, sum, |it, d| it.put(op | d));
+            }
+            Inst::Blend(d, left, from) => {
+                let n = self.vector(16, from, M);
+                self.two(0x4f09_0400, A, d as u32); // sshr v18.16b, #7
+                self.three(PICK, A, n, left as u32);
+                self.vector_copy(d as u32, A);
             }
             Inst::MulAddLanes(is_double, sum, a, b) => {
                 let m = self.vector(16, b, A);
@@ -72,9 +93,9 @@ impl Emitter {
                 let m = self.vector(if is_double { 8 } else { 4 }, b, A);
                 self.put(0x1e20_2000 | (is_double as u32) << 22 | m << 16 | (a as u32) << 5);
             }
-            Inst::FloatToFloat(is_double, d, from) => {
+            Inst::FloatToFloat(is_double, d, first, from) => {
                 let n = self.vector(if is_double { 4 } else { 8 }, from, A);
-                self.two(if is_double { 0x1e22_c000 } else { 0x1e62_4000 }, d as u32, n);
+                self.scalar(is_double, d, first, |it, d| it.two(if is_double { 0x1e22_c000 } else { 0x1e62_4000 }, d, n));
             }
             Inst::Shuffle(d, n, order) => {
                 let n = n as u32;
@@ -86,7 +107,8 @@ impl Emitter {
             }
             Inst::ShiftLanes(op, width, d, n, count) => self.shift_lanes(op, width, d as u32, n as u32, count as u32)?,
             Inst::Lanes(prefix, opcode, is_long, d, left, right, number) => {
-                self.operate(prefix, opcode, is_long, d as u32, left as u32, right as u32, number)?;
+                let right = self.vector(read_width(opcode), right, M);
+                self.operate(prefix, opcode, is_long, d as u32, left as u32, right, number)?;
             }
             _ => return Err(String::from("an instruction with no translation")),
         }
@@ -258,6 +280,23 @@ impl Emitter {
                 self.three(op | 0x4000_0000, B, l, r);
                 self.three(0x4e40_5800, d, A, B); // uzp2
             }
+            (1, 0x0ff5) => {
+                self.three(0x0e60_c000, A, l, r); // smull
+                self.three(0x4e60_c000, B, l, r);
+                self.three(0x4ea0_bc00, d, A, B); // addp
+            }
+            (1, 0x3804) => {
+                // Bytes without a sign by bytes with one, and then the sums of two, with the nearest number for what doesn't fit.
+                self.two(0x2f08_a400, A, l); // uxtl
+                self.two(0x0f08_a400, B, r); // sxtl
+                self.two(0x6f08_a400, C, l);
+                self.two(0x4f08_a400, D, r);
+                self.three(0x4e60_9c00, A, A, B);
+                self.three(0x4e60_9c00, C, C, D);
+                self.three(0x4e40_1800, B, A, C); // uzp1
+                self.three(0x4e40_5800, D, A, C); // uzp2
+                self.three(0x4e60_0c00, d, B, D); // sqadd
+            }
             (1, 0x0ff6) => {
                 self.three(0x6e20_7400, A, l, r); // uabd
                 self.two(0x6e20_2800, A, A); // uaddlp, up to 8 bytes
@@ -367,5 +406,16 @@ impl Emitter {
                 self.put(0x2a00_0000 | 17 << 16 | 1 << 10 | 16 << 5 | d);
             }
         }
+    }
+}
+
+/// How many bytes an operation on lanes reads where its last operand is in memory.
+fn read_width(opcode: u16) -> u8 {
+    match opcode {
+        0x3878 => 1,
+        0x3879 | 0x3822 | 0x3832 => 2,
+        0x3858 | 0x3821 | 0x3824 | 0x3831 | 0x3834 => 4,
+        0x3859 | 0x3820 | 0x3823 | 0x3825 | 0x3830 | 0x3833 | 0x3835 => 8,
+        _ => 16,
     }
 }

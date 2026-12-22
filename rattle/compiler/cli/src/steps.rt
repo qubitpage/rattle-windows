@@ -10,7 +10,7 @@ use crate::stored::{self, Input};
 use crate::{disk, messages, render};
 use base::{ItemId, Name};
 use codegen::{BuildError, Unit};
-use driver::{Diagnostic, Loaded, Session, TargetOs, Tests};
+use driver::{Diagnostic, Loaded, Session, Tests};
 use encoding::Encode;
 use engine::Mode;
 use files::Disk;
@@ -184,7 +184,7 @@ pub fn shims(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
 pub fn imports(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
     let (_, objects) = read_objects(arguments, pool)?;
     let boundary = boundary_of(arguments, &objects)?;
-    disk::write(arguments.output, &hosted::imports(&boundary))
+    disk::write(arguments.output, &hosted::imports(&boundary, false))
 }
 
 #[unconfined]
@@ -208,12 +208,6 @@ pub fn link_inputs(
     pool: &Pool,
 ) -> Result<(), String> {
     if let Some(path) = arguments.image {
-        if arguments.is_arm64 {
-            return Err(String::from("error: `--image` doesn't support `--target aarch64-linux`"));
-        }
-        if arguments.target_os == TargetOs::Windows {
-            return Err(String::from("error: `--image` doesn't support `--target x86_64-windows` yet"));
-        }
         return link_hosted(arguments, path, stored::load_whole(inputs, pool)?, pool);
     }
     check_needs_no_image(&stored::load_crossings(&inputs, pool)?)?;
@@ -223,14 +217,9 @@ pub fn link_inputs(
     parallel::leave(pool, inputs);
 
     let (limits, config) = (arguments.limits, arguments.runtime());
-    let linked = if arguments.is_arm64 {
-        codegen::link_arm64_program(needed, arguments.crate_name, limits, config, pool)
-    } else if arguments.target_os == TargetOs::Windows {
-        codegen::link_windows_program(needed, arguments.crate_name, limits, config, pool)
-    } else {
-        codegen::link_program(needed, arguments.crate_name, limits, config, pool)
-    };
-    let program = linked.map_err(|error| link_error(arguments, &error))?;
+    let program = codegen::link_program(needed, arguments.crate_name, limits, config, pool).map_err(
+        |error| link_error(arguments, &error),
+    )?;
 
     let outcome = disk::write_executable(arguments.output, &program);
     parallel::leave(pool, program.into_runs());
@@ -284,13 +273,13 @@ fn link_hosted(
     disk::write_executable(arguments.output, &executable)
 }
 
-fn boundary_of(arguments: &Arguments<'_>, objects: &[Object]) -> Result<Boundary, String> {
+pub fn boundary_of(arguments: &Arguments<'_>, objects: &[Object]) -> Result<Boundary, String> {
     Boundary::of(objects, arguments.crate_name).map_err(
         |error| format!("error: {}", messages::export_error(&error)),
     )
 }
 
-fn pruned(objects: Vec<Object>, roots: Vec<ItemId>, pool: &Pool) -> Vec<Object> {
+pub fn pruned(objects: Vec<Object>, roots: Vec<ItemId>, pool: &Pool) -> Vec<Object> {
     let needed = link_prune::without_pointees(&link_prune::prune(&objects, roots, pool), pool);
     // As in `interface`.
     std::mem::forget(objects);
@@ -328,7 +317,7 @@ fn check_name(earlier: Option<&Name>, name: &Name) -> Result<(), String> {
 }
 
 #[unconfined]
-fn read_objects(
+pub fn read_objects(
     arguments: &Arguments<'_>,
     pool: &Pool,
 ) -> Result<(Vec<Versions>, Vec<Object>), String> {
@@ -344,7 +333,7 @@ fn read_objects(
 }
 
 #[unconfined]
-fn open_objects(
+pub fn open_objects(
     arguments: &Arguments<'_>,
     pool: &Pool,
 ) -> Result<(Vec<Versions>, Vec<Input>), String> {
@@ -454,7 +443,7 @@ fn load(
     session.set_features(arguments.features_of(arguments.crate_name));
     session.set_debug_assertions(arguments.has_debug_assertions(arguments.crate_name));
     session.set_edition(arguments.edition_of(arguments.crate_name));
-    session.set_target_os(arguments.target_os);
+    session.set_target_os(arguments.target_os, arguments.checks_targets);
     session.set_variables(arguments.variables_of(arguments.crate_name));
     session.set_may_be_library(has_name(&arguments.library_crates, arguments.crate_name));
     let mut outcome = session.load(&Disk, root, pool);

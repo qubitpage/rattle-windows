@@ -25,6 +25,7 @@ pub struct Crate<'a> {
     pub has_debug_assertions: bool,
     pub edition: Option<u16>,
     pub target_os: TargetOs,
+    pub checks_targets: bool,
     pub variables: Vec<(String, String)>,
     pub is_library: bool,
     /// Whether some source depends on it.
@@ -224,6 +225,7 @@ fn parse_one<'a>(
         has_debug_assertions: arguments.has_debug_assertions(name),
         edition: arguments.edition_of(name),
         target_os: arguments.target_os,
+        checks_targets: arguments.checks_targets,
         variables: arguments.variables_of(name),
         is_library: has_name(&arguments.library_crates, name),
         is_wanted: false,

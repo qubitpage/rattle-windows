@@ -92,11 +92,11 @@ const HEAD: &str = "<!doctype html><html lang=en><meta charset=utf-8><meta name=
 :root{color-scheme:light dark;--back:#f6f7f9;--card:#fff;--ink:#16202c;--soft:#66717f;--line:#dfe3e8;--main:#0b7a6b}\
 @media(prefers-color-scheme:dark){:root{--back:#121214;--card:#1d1f23;--ink:#eceff2;--soft:#98a2ae;--line:#33373d;--main:#5bd1c0}}\
 *{box-sizing:border-box}body{margin:0;padding:20px 16px;max-width:640px;margin:auto;background:var(--back);color:var(--ink);font:17px/1.4 system-ui,sans-serif}\
-h1{margin:4px 0 0;font-size:30px}.left{margin:0 0 16px;color:var(--soft)}form{margin:0}.add{display:flex;gap:8px;margin-bottom:16px}\
+h1{margin:4px 0 0;font-size:30px}.left{margin:0 0 16px;color:var(--soft)}form{margin:0}.add{display:flex;margin-bottom:16px}.add input{margin-right:8px}\
 input{flex:1;min-width:0;padding:12px 14px;font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:12px}\
 button{font:inherit;border:0;cursor:pointer}.add button{padding:0 20px;border-radius:12px;background:var(--main);color:var(--back);font-weight:600}\
 ul{list-style:none;margin:0;padding:0;background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden}\
-li{display:flex;align-items:center;gap:12px;padding:10px 14px;border-top:1px solid var(--line)}li:first-child{border:0}li span{flex:1;overflow-wrap:anywhere}\
+li{display:flex;align-items:center;padding:10px 14px;border-top:1px solid var(--line)}li:first-child{border:0}li span{flex:1;margin:0 12px;overflow-wrap:anywhere}\
 li form{display:flex}.box{width:28px;height:28px;border-radius:9px;border:2px solid var(--main);background:none;color:var(--main);font-weight:700;line-height:1;padding:0}\
 .drop{width:40px;height:40px;background:none;color:var(--soft);font-size:24px}.done span{text-decoration:line-through;color:var(--soft)}\
 .none{color:var(--soft)}footer{margin-top:18px;text-align:center;color:var(--soft);font-size:14px}</style>";

@@ -416,7 +416,7 @@ fn lay_out(session: &mut Session, foreign: &[ItemId], pool: &Pool) -> Result<(),
     ensures { session.new.engine.inputs ≡ session.old.engine.inputs }
 {
     let target = target_of(session);
-    if !session.passes.scope.definitions.targets().contains(&target) {
+    if session.configuration.checks_targets && !session.passes.scope.definitions.targets().contains(&target) {
         let root = ItemId::root(session.name.as_str());
         return Err(vec![Diagnostic::new(
             root,

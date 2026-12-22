@@ -1,0 +1,217 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! Linking for the targets that no theorem covers: Windows, and ARM64 Linux and Android, for which the runtime's and the
+//! program's code is translated first. This is a crate of its own, so that nothing which is proved depends on it.
+
+#![targets("x86_64-linux")]
+
+mod elf_arm64;
+mod pe;
+
+use arm64::{Reference, translate};
+use base::{ItemId, Name};
+use codegen::without_theorem::{byte_routines, declare_main, holders, hosted_fills, hosted_reserve, in_objects, unproved};
+use codegen::BuildError;
+use elf_arm64::link_arm64;
+use limits::CompilationConfig;
+use link::Rope;
+use object::{Batch, Code, Contents, Declaration, Definition, Field, Object, Relocation, Runtime, Symbol};
+/// Where the import address table has the first function of the program's own DLLs, in words.
+pub use pe::first_own_slot;
+use pool::Pool;
+use runtime::{Calls, RuntimeConfig};
+
+/// Why there is no program.
+#[derive(Drop)]
+pub enum Error {
+    Build(BuildError),
+    /// Some of this item's x86-64 code has no translation to ARM64.
+    Untranslated(Name, String),
+}
+
+/// Like `link_program`, for x86-64 Windows. No theorem covers it. `dlls` are those that the program imports from, each with
+/// its functions; `objects` then has their stubs, and `exit` is the routine that ends the process.
+pub fn link_windows_program(
+    mut objects: Vec<Object>,
+    main_crate: &str,
+    dlls: &[(String, Vec<Name>)],
+    exit: Option<Code>,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    pool: &Pool,
+) -> Result<Rope, Error> {
+    let main = declare_main(main_crate);
+    let fills = unproved(&[holders(&objects, pool)]).map_err(|error| Error::Build(error))?;
+    let reserve = tables::stack_reserve();
+    let calls = in_objects(&objects, pool);
+    let mut runtime = runtime_windows::object(main, &calls, &fills, config, reserve);
+    if let Some(code) = exit {
+        runtime = with_exit(&runtime, &code);
+    }
+    objects.push(runtime);
+    objects.push(tables::object(limits));
+    objects.push(byte_routines());
+
+    // A program that asks for a window procedure has its own windows, so it gets no console.
+    let has_windows = calls.has(ItemId::root("win32_window_procedure"));
+    let linked = pe::link_windows(&objects, has_windows, dlls, pool);
+    let mut batches = Vec::new();
+    for object in objects {
+        batches.append(&mut object.into_batches());
+    }
+    parallel::leave(pool, batches);
+    linked.map_err(|error| Error::Build(BuildError::Link(error)))
+}
+
+fn with_exit(runtime: &Object, exit: &Code) -> Object {
+    let ending = Symbol::Runtime(Runtime::SystemCall(ItemId::root("exit_group")));
+    let mut definitions = Vec::new();
+    for batch in runtime.batches() {
+        for definition in batch.definitions() {
+            definitions.push(if definition.symbol() == ending {
+                Definition::new(definition.declaration().clone(), Contents::Code(exit.clone()))
+            } else {
+                definition.clone()
+            });
+        }
+    }
+    let mut imports = runtime.imports().to_vec();
+    imports.push(other_adapters::other::call_foreign());
+    Object::new(definitions, imports)
+}
+
+/// Like `link_program`, for ARM64. No theorem covers it.
+pub fn link_arm64_program(
+    mut objects: Vec<Object>,
+    main_crate: &str,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    pool: &Pool,
+) -> Result<Rope, Error> {
+    let main = declare_main(main_crate);
+    let fills = unproved(&[holders(&objects, pool)]).map_err(|error| Error::Build(error))?;
+    let reserve = tables::stack_reserve();
+    let calls = in_objects(&objects, pool);
+    let (system_call, end_thread) = (arm64::blob::system_call(), arm64::end_thread());
+    objects.push(runtime_windows::arm64_object(main, &calls, &fills, config, reserve, system_call, end_thread, false));
+    objects.push(tables::object(limits));
+    objects.push(byte_routines());
+
+    let mut translated = translated_all(&objects, false)?;
+    let linked = link_arm64(&mut translated, pool);
+    let mut batches = Vec::new();
+    for object in objects {
+        batches.append(&mut object.into_batches());
+    }
+    for object in translated {
+        batches.append(&mut object.into_batches());
+    }
+    parallel::leave(pool, batches);
+    linked.map_err(|error| Error::Build(BuildError::Link(error)))
+}
+
+/// The same for a program that libc starts, or for a library that has no `main_crate`. `objects` have their adapters, and
+/// `natives` what is ARM64 code already: the image's stubs, and the functions that C may call.
+pub fn link_hosted_arm64(
+    mut objects: Vec<Object>,
+    natives: Vec<Object>,
+    main_crate: Option<&str>,
+    destroy_all: Option<Declaration>,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    foreign_stack: u64,
+    pool: &Pool,
+) -> Result<Rope, Error> {
+    let fills = hosted_fills(objects.as_slice(), main_crate.is_some()).map_err(|error| Error::Build(error))?;
+    let reserve = hosted_reserve(foreign_stack).map_err(|error| Error::Build(error))?;
+    let (system_call, end_thread) = (arm64::blob::system_call(), arm64::end_thread());
+    let (entry, calls) = (hosted::entry(), Calls::all());
+    let standalone = vec![
+        runtime_windows::arm64_object(entry, &calls, &fills, config, reserve, system_call, end_thread, true),
+        tables::object(limits),
+        byte_routines(),
+    ];
+    let main = main_crate.map(|name| declare_main(name));
+    let (mut runtime, own) = hosted::arm64_runtime(&standalone, main, config, reserve as i32, destroy_all);
+    objects.append(&mut runtime);
+
+    let mut translated = translated_all(&objects, true)?;
+    translated.extend(natives);
+    translated.push(own);
+    let linked = link_arm64(&mut translated, pool);
+    std::mem::forget(objects);
+    linked.map_err(|error| Error::Build(BuildError::Link(error)))
+}
+
+fn translated_all(objects: &[Object], is_hosted: bool) -> Result<Vec<Object>, Error> {
+    let mut translated = Vec::with_capacity(objects.len());
+    for object in objects {
+        translated.push(translated_object(object, is_hosted)?);
+    }
+    Ok(translated)
+}
+
+fn translated_object(object: &Object, is_hosted: bool) -> Result<Object, Error> {
+    let mut batches = Vec::with_capacity(object.batches().len());
+    for batch in object.batches() {
+        let mut definitions = Vec::with_capacity(batch.definitions().len());
+        for definition in batch.definitions() {
+            definitions.push(translated_definition(definition, is_hosted)?);
+        }
+        batches.push(Batch::new(definitions));
+    }
+    Ok(Object::from_batches(batches, object.imports().to_vec()))
+}
+
+/// Tables, and what is ARM64 code already, stay as they are.
+fn translated_definition(definition: &Definition, is_hosted: bool) -> Result<Definition, Error> {
+    let symbol = definition.symbol();
+    let is_code = matches!(symbol, Symbol::Function(_) | Symbol::Thunk(_) | Symbol::Runtime(_));
+    let code = match definition.contents() {
+        Contents::Code(code) if is_code && !runtime_windows::is_untranslated(symbol) => code,
+        _ => return Ok(definition.clone()),
+    };
+    let name = definition.declaration().name();
+
+    let mut references = Vec::with_capacity(code.relocations().len());
+    for it in code.relocations() {
+        let is_address = match it.field() {
+            Field::Near => false,
+            Field::Address(_) => true,
+            _ => return Err(Error::Untranslated(name.clone(), String::from("a far reference"))),
+        };
+        references.push(Reference { offset: it.offset(), is_address });
+    }
+    // The routines on bytes work for one thread at a time. What the others share, they read and write without locks.
+    let is_alone = matches!(symbol, Symbol::Runtime(Runtime::Copy | Runtime::Fill | Runtime::Compare | Runtime::Remainder));
+    let is_shared = matches!(symbol, Symbol::Runtime(_)) && !is_alone;
+    // The runtime is made by its own generator, and has neither tables nor constants.
+    let is_optimized = !matches!(symbol, Symbol::Runtime(_));
+    let translated = match translate(code.bytes(), &references, is_shared, is_optimized) {
+        Ok(it) => it,
+        Err(why) => return Err(Error::Untranslated(name.clone(), why)),
+    };
+
+    // Linux gives the arguments at its own stack pointer.
+    let mut bytes = Vec::with_capacity(translated.bytes.len() + 8);
+    let mut before = 0;
+    if symbol == Symbol::Runtime(Runtime::Start) {
+        bytes.extend_from_slice(&arm64::FIRST_INSTRUCTION.to_le_bytes());
+        before = 4;
+        if is_hosted {
+            // Our stack goes on below libc's frames, and what a signal's handler needs has to stay out of it.
+            bytes.extend_from_slice(&arm64::LOWER_STACK.to_le_bytes());
+            before = 8;
+        }
+    }
+    bytes.extend_from_slice(&translated.bytes);
+    let mut relocations = Vec::with_capacity(references.len());
+    for (it, word) in code.relocations().iter().zip(translated.words.iter()) {
+        relocations.push(Relocation::new(*word + before, Field::WordLow, it.target()));
+    }
+    for word in translated.words.iter().skip(references.len()) {
+        relocations.push(Relocation::new(*word + before, Field::WordLow, runtime_windows::system_call_routine()));
+    }
+    Ok(Definition::new(definition.declaration().clone(), Contents::Code(Code::new(bytes, relocations))))
+}

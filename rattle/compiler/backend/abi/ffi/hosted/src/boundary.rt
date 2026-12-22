@@ -69,6 +69,11 @@ impl Boundary {
         self.main.is_none()
     }
 
+    /// The C function that drops a thread's locals, if the objects have it.
+    pub fn thread_end(&self, objects: &[Object]) -> Option<Declaration> {
+        find_functions(objects, &[self.destroy_all?]).pop()
+    }
+
     /// The functions that are called from outside the objects.
     pub fn roots(&self) -> Vec<ItemId> {
         let mut roots = Vec::new();
