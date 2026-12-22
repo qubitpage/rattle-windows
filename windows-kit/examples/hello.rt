@@ -1,0 +1,14 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! A console program for Windows and Linux.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux", "x86_64-windows")]
+
+fn main() {
+    println!("Hello from Rattle");
+    for (i, a) in std::env::args().enumerate().skip(1) {
+        println!("argument {}: {}", i, a);
+    }
+}

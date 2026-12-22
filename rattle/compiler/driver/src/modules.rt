@@ -19,7 +19,7 @@ use crate::Session;
 use crate::error::Error;
 pub use again::Change;
 use base::{ItemId, SourceFile, Span};
-use expansion::{Conditions, Configuration, ErasedFile};
+use expansion::{Conditions, Configuration, ErasedFile, TargetOs};
 use files::Files;
 pub(crate) use paths::Asked;
 use paths::{Declared, children_of};
@@ -326,6 +326,11 @@ impl Session {
         if let Some(year) = year {
             self.configuration.edition = year;
         }
+    }
+
+    /// And here. Linux is the default.
+    pub fn set_target_os(&mut self, os: TargetOs) {
+        self.configuration.target_os = os;
     }
 
     /// And here.

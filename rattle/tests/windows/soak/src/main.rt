@@ -1,0 +1,142 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! Works for as many seconds as its argument says: threads, memory, maps, files, pipes of data between threads and
+//! TCP connections, each checked. Its memory should stay level, and its exit status is 0 if every check passed.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux", "x86_64-windows")]
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn next(seed: &mut u64) -> u64 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    *seed
+}
+
+fn memory(seed: &mut u64) -> bool {
+    let mut blocks: Vec<Vec<u8>> = Vec::new();
+    for i in 0..40u8 {
+        let size = (next(seed) % 3_000_000) as usize + 1;
+        let mut b = vec![i; size];
+        b[size - 1] = i ^ 0x5a;
+        blocks.push(b);
+        if blocks.len() > 12 {
+            let gone = blocks.remove((next(seed) % 12) as usize);
+            if gone.len() > 1 && gone[gone.len() - 1] ^ 0x5a != gone[0] {
+                return false;
+            }
+        }
+    }
+    let mut map: HashMap<u64, String> = HashMap::new();
+    for i in 0..3000u64 {
+        map.insert(i, format!("value {}", i * 7));
+    }
+    for i in (0..3000u64).step_by(3) {
+        map.remove(&i);
+    }
+    map.len() == 2000 && map.get(&2999) == Some(&String::from("value 20993"))
+}
+
+fn files(seed: &mut u64, name: &str) -> io::Result<bool> {
+    let data: Vec<u8> = (0..(next(seed) % 200_000) as usize).map(|i| (i % 253) as u8).collect();
+    fs::write(name, &data)?;
+    let good = fs::read(name)? == data && fs::metadata(name)?.len() == data.len() as u64;
+    fs::remove_file(name)?;
+    Ok(good)
+}
+
+fn sockets(address: std::net::SocketAddr, seed: &mut u64) -> io::Result<bool> {
+    let data: Vec<u8> = (0..(next(seed) % 300_000) as usize + 1).map(|i| (i % 249) as u8).collect();
+    let mut s = TcpStream::connect(address)?;
+    s.set_read_timeout(Some(Duration::from_secs(20)))?;
+    let mut back = Vec::new();
+    let mut writer = s.try_clone()?;
+    let sent = data.clone();
+    let sending = thread::spawn(move || writer.write_all(&sent).and_then(|_| writer.shutdown(Shutdown::Write)).is_ok());
+    s.read_to_end(&mut back)?;
+    Ok(sending.join().unwrap_or(false) && back == data)
+}
+
+fn echo(mut s: TcpStream) {
+    let mut part = [0u8; 16384];
+    while let Ok(n) = s.read(&mut part) {
+        if n == 0 || s.write_all(&part[..n]).is_err() {
+            break;
+        }
+    }
+}
+
+fn main() -> io::Result<ExitCode> {
+    let seconds: u64 = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(20);
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let address = listener.local_addr()?;
+    thread::spawn(move || {
+        for s in listener.incoming() {
+            if let Ok(s) = s {
+                thread::spawn(move || echo(s));
+            }
+        }
+    });
+    let (rounds, failures) = (Arc::new(AtomicU64::new(0)), Arc::new(Mutex::new(Vec::<String>::new())));
+    let start = Instant::now();
+    let mut workers = Vec::new();
+    for w in 0..6u64 {
+        let (rounds, failures) = (Arc::clone(&rounds), Arc::clone(&failures));
+        workers.push(thread::spawn(move || {
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(w + 1);
+            let name = format!("soak-{}.tmp", w);
+            let fail = |what: String| failures.lock().unwrap().push(what);
+            while start.elapsed().as_secs() < seconds {
+                if !memory(&mut seed) {
+                    fail(String::from("memory"));
+                }
+                match files(&mut seed, &name) {
+                    Ok(true) => {}
+                    other => fail(format!("files {:?}", other)),
+                }
+                match sockets(address, &mut seed) {
+                    Ok(true) => {}
+                    other => fail(format!("sockets {:?}", other)),
+                }
+                let (tx, rx) = mpsc::channel();
+                let few: Vec<_> = (0..8u64)
+                    .map(|i| {
+                        let tx = tx.clone();
+                        thread::spawn(move || {
+                            let _ = tx.send(i * i);
+                        })
+                    })
+                    .collect();
+                drop(tx);
+                for t in few {
+                    let _ = t.join();
+                }
+                if rx.iter().sum::<u64>() != 140 {
+                    fail(String::from("threads"));
+                }
+                rounds.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+    }
+    for w in workers {
+        let _ = w.join();
+    }
+    let failures = failures.lock().unwrap();
+    println!("{} rounds in {} s, {} failures", rounds.load(Ordering::SeqCst), start.elapsed().as_secs(), failures.len());
+    for f in failures.iter().take(10) {
+        println!("FAIL {}", f);
+    }
+    Ok(if failures.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}

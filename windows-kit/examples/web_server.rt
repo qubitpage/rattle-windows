@@ -1,0 +1,51 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! A small web server on std::net, with a thread for each visitor. Start it and open http://127.0.0.1:8080
+//! With an argument, it listens at that port. The same source is a Linux program too.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux", "x86_64-windows")]
+
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+fn serve(stream: TcpStream, visits: &AtomicUsize) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut reader = BufReader::new(&stream);
+    let mut request = String::new();
+    reader.read_line(&mut request)?;
+    let mut header = String::new();
+    while reader.read_line(&mut header)? > 2 {
+        header.clear();
+    }
+    let path = request.split(' ').nth(1).unwrap_or("/");
+    let (status, body) = if path == "/" {
+        let n = visits.fetch_add(1, Ordering::SeqCst) + 1;
+        ("200 OK", format!("<h1>Hello from Rattle</h1><p>Visit {}.</p>", n))
+    } else {
+        ("404 Not Found", String::from("<h1>No such page</h1>"))
+    };
+    let mut out = &stream;
+    write!(out, "HTTP/1.1 {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", status, body.len(), body)
+}
+
+fn main() -> io::Result<()> {
+    let port: u16 = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(8080);
+    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    println!("http://{}", listener.local_addr()?);
+    let visits = Arc::new(AtomicUsize::new(0));
+    for stream in listener.incoming() {
+        let stream = stream?;
+        let visits = Arc::clone(&visits);
+        thread::spawn(move || {
+            // A visitor who leaves early is no concern of the others.
+            let _ = serve(stream, &visits);
+        });
+    }
+    Ok(())
+}

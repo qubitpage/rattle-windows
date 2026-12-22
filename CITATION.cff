@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below."
+title: "Rattle for Windows: a native Windows x86-64 target for Anthropic's Rattle language"
+type: software
+authors:
+  - family-names: "Rusu"
+    given-names: "Mircea Silviu"
+    affiliation: "Qubitpage"
+url: "https://qubitpage.com/rattle-windows"
+repository-code: "https://github.com/qubitpage/rattle-windows"
+license: Apache-2.0
+version: 0.1.0
+date-released: 2026-12-22
+references:
+  - type: software
+    title: "Rattle"
+    authors:
+      - name: "Anthropic PBC"
+    repository-code: "https://github.com/anthropics/rattle"
+    license: Apache-2.0

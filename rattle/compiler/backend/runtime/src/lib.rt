@@ -25,7 +25,7 @@ ghost { use RattleBehavior.Budget as budget };
 ghost { from RattleLinux.SystemCalls use allowed };
 ghost { from std.List use map };
 
-mod calls;
+pub mod calls;
 mod config;
 mod fills;
 mod futex;

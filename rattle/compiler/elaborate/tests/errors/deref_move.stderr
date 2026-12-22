@@ -1,4 +1,4 @@
-error: only `core`, `alloc`, `os` and `std` can declare this
+error: only `core`, `alloc`, `os`, `std` and `windows` can declare this
   --> deref_move.rt:13:1
    |
 13 | impl DerefMove for Wrapper {

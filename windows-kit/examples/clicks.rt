@@ -1,0 +1,77 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! A window that draws a dot where it is clicked, counts the clicks, and moves a ball with a timer.
+//! Escape closes it. With an argument "--auto", it clicks itself three times and closes after one
+//! second, for a test with no one at the screen; its exit status is then the number of clicks seen.
+
+#![dialect(Rust)]
+#![targets("x86_64-windows")]
+
+use std::process::ExitCode;
+use windows::gui::{self, Api};
+
+fn digits(mut n: usize) -> String {
+    let mut out = Vec::new();
+    loop {
+        out.push((b'0' + (n % 10) as u8) as char);
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let mut text = String::new();
+    while let Some(c) = out.pop() {
+        text.push(c);
+    }
+    text
+}
+
+fn main() -> ExitCode {
+    let auto = std::env::args().any(|a| a == "--auto");
+    let api = Api::new();
+    let window = api.open("Rattle on Windows", 640, 420);
+    let post = api.user32.get("PostMessageW");
+    if auto {
+        for i in 0..3 {
+            let lparam = (100 + 60 * i) | (150 << 16);
+            unsafe { post.call(&[window.handle, gui::WM_LBUTTONDOWN as usize, 1, lparam]) };
+        }
+    }
+    api.timer(&window, 1, 30);
+    let mut dots: Vec<(i32, i32)> = Vec::new();
+    let mut ball: i32 = 0;
+    let mut ticks: usize = 0;
+    while let Some(events) = api.wait() {
+        for event in events {
+            match event.message {
+                gui::WM_LBUTTONDOWN => {
+                    dots.push(gui::point(event.lparam));
+                    api.repaint(&window);
+                }
+                gui::WM_KEYDOWN if event.wparam == 0x1b => api.close(&window),
+                gui::WM_TIMER => {
+                    ball = (ball + 4) % 600;
+                    ticks += 1;
+                    if auto && ticks == 34 {
+                        api.close(&window);
+                    }
+                    api.repaint(&window);
+                }
+                gui::WM_PAINT => api.paint(&window, |c| {
+                    c.fill(0, 0, c.width, c.height, gui::rgb(24, 26, 33));
+                    c.fill(0, 0, c.width, 56, gui::rgb(40, 44, 58));
+                    c.text(16, 12, 28, "Rattle on Windows", gui::rgb(235, 238, 245));
+                    let label = String::from("Clicks: ") + &digits(dots.len());
+                    c.text(16, 70, 22, &label, gui::rgb(160, 200, 255));
+                    for (x, y) in &dots {
+                        c.circle(*x, *y, 10, gui::rgb(255, 170, 60));
+                    }
+                    c.circle(20 + ball, c.height - 40, 14, gui::rgb(90, 210, 140));
+                }),
+                _ => {}
+            }
+        }
+    }
+    ExitCode::from(dots.len() as u8)
+}

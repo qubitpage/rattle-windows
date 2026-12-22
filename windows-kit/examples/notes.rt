@@ -1,0 +1,99 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! A small notepad: Windows' own text box and buttons, and std for the file. It keeps the text in notes.txt, in the
+//! folder where it starts, and asks before it closes with changes. With "--auto" it types, saves and closes by itself, for a test.
+
+#![dialect(Rust)]
+#![targets("x86_64-windows")]
+
+use std::fs;
+use std::process::ExitCode;
+use windows::gui::{self, Api, Window};
+use windows::{keep_open, text, wide};
+
+const FILE: &str = "notes.txt";
+const SAVE: usize = 101;
+const CLEAR: usize = 102;
+const EDIT: usize = 0x0020_1044; // WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN
+
+fn read(api: &Api, control: usize) -> String {
+    unsafe {
+        let length = api.user32.get("GetWindowTextLengthW").call(&[control]) as u32 as usize;
+        let mut units = vec![0u16; length + 1];
+        api.user32.get("GetWindowTextW").call(&[control, units.as_mut_ptr() as usize, units.len()]);
+        text(&units)
+    }
+}
+
+fn write(api: &Api, control: usize, words: &str) {
+    let words = wide(words);
+    unsafe { api.user32.get("SetWindowTextW").call(&[control, words.as_ptr() as usize]) };
+}
+
+/// Whether the user answered yes.
+fn ask(api: &Api, window: &Window, question: &str) -> bool {
+    let (question, title) = (wide(question), wide("Notes"));
+    // 0x34: MB_YESNO and the warning sign. 6: IDYES.
+    unsafe { api.user32.get("MessageBoxW").call(&[window.handle, question.as_ptr() as usize, title.as_ptr() as usize, 0x34]) as u32 == 6 }
+}
+
+fn main() -> ExitCode {
+    let is_auto = std::env::args().any(|a| a == "--auto");
+    gui::use_modern_look();
+    let api = Api::new();
+    let window = api.open("Notes", 640, 460);
+    let edit = api.control(&window, "EDIT", "", EDIT, 100);
+    let save = api.control(&window, "BUTTON", "Save", 0, SAVE);
+    let clear = api.control(&window, "BUTTON", "Clear", 0, CLEAR);
+    // What the file has.
+    let mut kept = fs::read_to_string(FILE).unwrap_or_default();
+    write(&api, edit, &kept);
+    // The user may have changes to save, so the program decides when the window closes.
+    keep_open(true);
+
+    let arrange = || {
+        let (width, height) = api.size(&window);
+        let s = |n| api.scale(&window, n);
+        api.place(save, s(10), s(10), s(90), s(30));
+        api.place(clear, s(110), s(10), s(90), s(30));
+        api.place(edit, s(10), s(50), width - s(20), height - s(60));
+    };
+    arrange();
+    api.focus(edit);
+    if is_auto {
+        write(&api, edit, "typed by a test: ăîșț €");
+        unsafe { api.user32.get("PostMessageW").call(&[window.handle, gui::WM_COMMAND as usize, SAVE, save]) };
+    }
+
+    let mut saved = false;
+    while let Some(events) = api.wait() {
+        for event in events {
+            match event.message {
+                gui::WM_SIZE => arrange(),
+                gui::WM_SETFOCUS => api.focus(edit),
+                gui::WM_COMMAND if event.wparam == SAVE => {
+                    let now = read(&api, edit);
+                    saved = fs::write(FILE, &now).is_ok();
+                    if saved {
+                        kept = now;
+                    }
+                    if is_auto {
+                        api.close(&window);
+                    } else {
+                        api.message_box("Notes", if saved { "Saved." } else { "The file could not be written." });
+                    }
+                }
+                gui::WM_CLOSE => {
+                    if read(&api, edit) == kept || ask(&api, &window, "Close without saving?") {
+                        api.close(&window);
+                    }
+                }
+                gui::WM_COMMAND if event.wparam == CLEAR => write(&api, edit, ""),
+                gui::WM_PAINT => api.paint(&window, |c| c.fill(0, 0, c.width, c.height, gui::rgb(243, 246, 247))),
+                _ => {}
+            }
+        }
+    }
+    if is_auto && !saved { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}

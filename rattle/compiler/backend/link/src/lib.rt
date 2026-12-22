@@ -25,6 +25,7 @@ mod elf;
 mod layout;
 mod locals;
 mod parts;
+mod pe;
 mod reach;
 mod recent;
 mod references;
@@ -65,6 +66,36 @@ pub enum Error {
     TooFar(Name),
     /// The items' names take `MAX_NAME_BYTES` bytes or more in the symbol table.
     NamesTooLong,
+}
+
+/// Makes an x86-64 Windows executable that starts at `Runtime::Start`. It has no stubs, so it is at
+/// most 2 GiB. No theorem covers it.
+#[partial]
+pub fn link_windows(objects: &[Object], has_windows: bool, pool: &Pool) -> Result<Rope, Error> {
+    let layout = Layout::new_in(objects, pool)?;
+    if !reach::is_small(&layout) {
+        return Err(Error::TooLarge);
+    }
+    if !layout.defines(Symbol::Runtime(Runtime::Start)) {
+        return Err(Error::NoStart);
+    }
+    let Parts {
+        pointers,
+        rodata,
+        text,
+        variables,
+    } = Parts::new(objects, &layout, pool)?;
+    reach::check(objects, &layout)?;
+
+    let body = elf::join_sections(
+        layout.sizes(),
+        contents::joined(pointers),
+        contents::joined(rodata),
+        contents::joined(text),
+        contents::joined(variables),
+    );
+    let entry = layout.address(Symbol::Runtime(Runtime::Start));
+    Ok(pe::write(layout.sizes(), entry, has_windows, body))
 }
 
 /// Makes an executable that starts at `Runtime::Start`.

@@ -3,7 +3,7 @@
 
 //! The command line.
 
-use driver::Tests;
+use driver::{TargetOs, Tests};
 use limits::{CompilationConfig, EffortConfig};
 use runtime::RuntimeConfig;
 
@@ -137,6 +137,10 @@ options of link and verdict:
   --stack-size BYTES   the stack size to use when `ulimit -s` is too large (default: 8 MiB)
   --table-space BYTES  room for the tables that generic code builds (default: 256 MiB)
 
+option of bodies, object, build and verdict:
+  --target NAME  x86_64-linux (default) or x86_64-windows. A crate builds for a target only if its
+                 `#![targets(..)]` lists it, and every crate below it does too
+
 option of theorem, and of verdict with no --image:
   --processor NAME  x86-64-v3 (default) or x86-64-v4+vbmi2+vnni+vpopcntdq, which needs VBMI
                     too. A theorem has the code of each `asm fn` that runs on it, and a verdict
@@ -225,6 +229,7 @@ pub struct Arguments<'a> {
     stack_size: u64,
     table_space: u64,
     pub uses_avx512: bool,
+    pub target_os: TargetOs,
     pub foreign_stack: u64,
     search_depth: u32,
     effort: EffortConfig,
@@ -281,6 +286,7 @@ impl<'a> Arguments<'a> {
             stack_size: limits::DEFAULT_STACK_BYTES,
             table_space: limits::DEFAULT_TABLE_SPACE_BYTES,
             uses_avx512: false,
+            target_os: TargetOs::Linux,
             foreign_stack: limits::DEFAULT_FOREIGN_STACK_BYTES,
             search_depth: limits::DEFAULT_SEARCH_DEPTH,
             effort: EffortConfig::default(),
@@ -350,6 +356,7 @@ impl<'a> Arguments<'a> {
         }
         arguments.check_image()?;
         arguments.check_processor()?;
+        arguments.check_target()?;
         arguments.check_mir()?;
         if arguments.is_trial && !matches!(arguments.step, Step::Theorem) {
             return Err(String::from("error: only the `theorem` step takes `--trial`"));
@@ -443,6 +450,18 @@ impl<'a> Arguments<'a> {
         if self.uses_avx512 && !is_used {
             return Err(String::from(
                 "error: only `theorem`, and `verdict` with no `--image`, take this `--processor`",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Windows has no backend yet, so its code can be checked but not compiled.
+    fn check_target(&self) -> Result<(), String> {
+        // Windows has a backend for unproved executables only: no theorem, verdict or image yet.
+        let proves = matches!(self.step, Step::CodegenInterface | Step::Theorem | Step::Verdict);
+        if self.target_os == TargetOs::Windows && proves {
+            return Err(String::from(
+                "error: `--target x86_64-windows` makes unproved executables only, with `build`, `object` and `link`",
             ));
         }
         Ok(())
@@ -614,6 +633,7 @@ impl<'a> Arguments<'a> {
             "--stack-size" => self.stack_size = parse_stack_size(value)?,
             "--table-space" => self.table_space = parse_size(value)?,
             "--processor" => self.uses_avx512 = parse_processor(value)?,
+            "--target" => self.target_os = parse_target(value)?,
             "--foreign-stack" => self.foreign_stack = parse_size(value)?,
             "--threads" => self.threads = Some(parse_count(value)?),
             "--seed" => self.seed = Some(parse_amount(value)?),
@@ -829,6 +849,15 @@ fn parse_processor(word: &str) -> Result<bool, String> {
         "x86-64-v3" => Ok(false),
         "x86-64-v4+vbmi2+vnni+vpopcntdq" => Ok(true),
         _ => Err(format!("error: unknown processor `{word}`")),
+    }
+}
+
+/// The operating system of a target's name.
+fn parse_target(word: &str) -> Result<TargetOs, String> {
+    match word {
+        "x86_64-linux" => Ok(TargetOs::Linux),
+        "x86_64-windows" => Ok(TargetOs::Windows),
+        _ => Err(format!("error: unknown target `{word}`")),
     }
 }
 

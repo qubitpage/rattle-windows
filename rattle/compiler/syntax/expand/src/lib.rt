@@ -41,7 +41,7 @@ mod trace;
 mod transcribe;
 mod writers;
 
-pub use conditions::{Conditions, Configuration, TestBelow, Tests};
+pub use conditions::{Conditions, Configuration, TargetOs, TestBelow, Tests};
 pub use contracts::{Binding, Constant};
 pub use derive::{Projection, projections_in};
 pub use erase::{ErasedFile, erase_in_file};

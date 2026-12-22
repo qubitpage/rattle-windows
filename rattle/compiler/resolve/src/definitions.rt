@@ -451,7 +451,7 @@ impl Definitions {
     }
 
     pub(crate) fn is_library(&self) -> bool {
-        self.is_core() || matches!(self.krate(), "alloc" | "os" | "std")
+        self.is_core() || matches!(self.krate(), "alloc" | "os" | "std" | "windows")
     }
 
     /// Whether it has the library's rights, or a name that the compiler or the library relies on.

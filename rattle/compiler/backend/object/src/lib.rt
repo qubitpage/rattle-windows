@@ -20,6 +20,7 @@ mod rope;
 mod stored;
 mod stubs;
 mod symbol;
+pub mod windows;
 
 pub use batch::Batch;
 pub use code::Code;

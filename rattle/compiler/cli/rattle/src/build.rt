@@ -20,6 +20,7 @@ mod stamp;
 mod whole;
 
 use crate::{bodies, config};
+use driver::TargetOs;
 use backend::Generator;
 use base::ItemId;
 use cli::arguments::Arguments;
@@ -90,6 +91,9 @@ fn build_listed<'a>(
         Generator::Quick(policy) => {
             let own = specialize(arguments, &build, policy, pool)?;
             link(arguments, own, build, pool)?;
+        }
+        Generator::Optimizing if arguments.target_os == TargetOs::Windows => {
+            return Err(String::from("error: `-O3` doesn't support `--target x86_64-windows` yet"));
         }
         Generator::Optimizing => {
             // This compiles the built crates too, so the size of the source doesn't tell its work.

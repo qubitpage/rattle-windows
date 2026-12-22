@@ -369,7 +369,7 @@ impl Error {
             Error::NotLibrary =>
                 "only a crate in `--library-crates` can have this name, or declare the prelude",
             Error::OnlyInCore => "only `core` can declare this",
-            Error::OnlyInLibrary => "only `core`, `alloc`, `os` and `std` can declare this",
+            Error::OnlyInLibrary => "only `core`, `alloc`, `os`, `std` and `windows` can declare this",
             Error::LocationParameter =>
                 "a function's last parameter can't be a `Location`; use `#[track_caller]`",
             Error::OnlyOnCrate => "this attribute goes on a crate, as `#![..]` in its root",

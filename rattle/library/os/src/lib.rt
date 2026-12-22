@@ -3,6 +3,7 @@
 
 //! What needs an operating system, but no heap.
 
+#![targets("x86_64-linux", "x86_64-windows")]
 #![total]
 
 mod intrinsics;

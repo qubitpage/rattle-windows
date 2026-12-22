@@ -1,0 +1,14 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! A message box: the smallest Windows program with a user interface.
+
+#![dialect(Rust)]
+#![targets("x86_64-windows")]
+
+use windows::gui::Api;
+
+fn main() {
+    let api = Api::new();
+    api.message_box("Rattle", "Hello from a Rattle program on Windows.");
+}

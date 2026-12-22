@@ -1,0 +1,98 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! What an everyday Windows program needs of std: arguments, the environment, files and folders,
+//! time, threads, memory and maps. Prints a line for each check; the exit status is the number that
+//! failed. With the argument "panic", it panics instead.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux", "x86_64-windows")]
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn check(failed: &mut u8, name: &str, good: bool) {
+    if good {
+        println!("ok   {}", name);
+    } else {
+        println!("FAIL {}", name);
+        *failed += 1;
+    }
+}
+
+fn main() -> ExitCode {
+    let mut failed: u8 = 0;
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() > 1 && args[1] == "panic" {
+        panic!("asked to panic");
+    }
+    check(&mut failed, "arguments keep spaces and accents", args.len() == 3 && args[1] == "two words" && args[2] == "căsuță");
+    check(&mut failed, "environment variable", std::env::var("RATTLE_TEST") == Ok(String::from("value 7")));
+    check(&mut failed, "missing environment variable", std::env::var("RATTLE_NOT_SET").is_err());
+
+    let _ = fs::remove_dir_all("rt-everyday");
+    check(&mut failed, "create nested folders", fs::create_dir_all("rt-everyday/a/b").is_ok());
+    let text = "line one\nlinia doi: ăîșț\n";
+    check(&mut failed, "write a file with accents in its name", fs::write("rt-everyday/a/fișă.txt", text).is_ok());
+    check(&mut failed, "read it back", fs::read_to_string("rt-everyday/a/fișă.txt").map(|t| t == text).unwrap_or(false));
+    check(&mut failed, "missing file is NotFound", fs::read("rt-everyday/none").map_err(|e| e.kind() == std::io::ErrorKind::NotFound) == Err(true));
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(folder) = fs::read_dir("rt-everyday/a") {
+        for entry in folder {
+            if let Ok(entry) = entry {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    names.sort();
+    check(&mut failed, "list a folder", names == ["b", "fișă.txt"]);
+    check(&mut failed, "rename", fs::rename("rt-everyday/a/fișă.txt", "rt-everyday/a/b/moved.txt").is_ok());
+    let size = fs::metadata("rt-everyday/a/b/moved.txt").map(|m| m.len()).unwrap_or(0);
+    check(&mut failed, "size", size == text.len() as u64);
+    let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    check(&mut failed, "3 MB file round trip", fs::write("rt-everyday/big", &big).is_ok() && fs::read("rt-everyday/big").map(|b| b == big).unwrap_or(false));
+    check(&mut failed, "remove the tree", fs::remove_dir_all("rt-everyday").is_ok() && fs::metadata("rt-everyday").is_err());
+
+    let start = Instant::now();
+    thread::sleep(Duration::from_millis(50));
+    let slept = start.elapsed().as_millis();
+    check(&mut failed, "sleep 50 ms", slept >= 49 && slept < 2000);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    check(&mut failed, "the clock is past 2026", now > 1_790_000_000);
+
+    let total = Arc::new(Mutex::new(0u64));
+    let mut threads = Vec::new();
+    for i in 0..8u64 {
+        let total = Arc::clone(&total);
+        threads.push(thread::spawn(move || {
+            for k in 0..20_000u64 {
+                *total.lock().unwrap() += (i + k) % 3;
+            }
+        }));
+    }
+    for t in threads {
+        let _ = t.join();
+    }
+    let mut expected = 0u64;
+    for i in 0..8u64 {
+        for k in 0..20_000u64 {
+            expected += (i + k) % 3;
+        }
+    }
+    check(&mut failed, "8 threads share a mutex", *total.lock().unwrap() == expected);
+
+    let mut map: HashMap<String, usize> = HashMap::new();
+    for i in 0..100_000usize {
+        map.insert(format!("key {}", i), i);
+    }
+    check(&mut failed, "100,000 strings in a map", map.len() == 100_000 && map.get("key 77777") == Some(&77_777));
+    let blocks: Vec<Vec<u8>> = (0..200).map(|i| vec![i as u8; 1 << 20]).collect();
+    check(&mut failed, "200 MB of memory", blocks.iter().enumerate().all(|(i, b)| b[b.len() - 1] == i as u8));
+    let _ = std::io::stdout().flush();
+    ExitCode::from(failed)
+}

@@ -1,0 +1,209 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The runtime for x86-64 Windows. It is the Linux runtime's code, with each Linux system call sent
+//! to an emulation on top of Windows (`blobs.rt`), and a start that first gives that code the stack,
+//! arguments and environment that Linux would.
+//!
+//! Every system call runs on the thread's own Windows stack, so Windows' stack checks and exception
+//! handling see a stack that they know. The Rattle stacks are memory that the runtime maps itself.
+//!
+//! No theorem covers this runtime.
+
+#![targets("x86_64-linux")]
+
+mod blobs;
+mod futex;
+mod inputs;
+mod launch;
+mod linux;
+mod pages;
+mod report;
+mod slots;
+mod thread;
+mod vdso;
+
+use assembler::RelativeOp::LoadAddress;
+use assembler::{Address, Assembler, Instruction, Register, Width};
+use base::{ItemId, Name};
+use object::{Code, Contents, Declaration, Definition, Marker, Object, Runtime, Symbol};
+use runtime::{Calls, Fills, RuntimeConfig};
+
+/// An object that starts the process on Windows, calls `main` and exits with its result.
+pub fn object(
+    main: Declaration,
+    calls: &Calls,
+    fills: &Fills,
+    defaults: RuntimeConfig,
+    reserve: u32,
+) -> Object {
+    let (stack, tables) = (defaults.stack_size(), table_bytes(windows_table_space(defaults.table_space())));
+    let linux_start = thread::start(
+        calls.has_clock(),
+        main.symbol(),
+        stack,
+        tables,
+        reserve as i32,
+        fills,
+    );
+
+    let mut asm = Assembler::new();
+    load_import_table(&mut asm);
+    asm.append(&Code::new(blobs::prestart(), Vec::new()));
+    asm.append(&linux_start);
+    let start = asm.finish_short();
+
+    let mut definitions = vec![
+        routine(Runtime::Start, "_start", start),
+        routine(Runtime::Overflow, "_overflow", breakpoint()),
+        routine(Runtime::MapPages, "_map_pages", pages::map(reserve as i32)),
+        routine(Runtime::UnmapPages, "_unmap_pages", pages::unmap()),
+        routine(Runtime::Spawn, "_spawn", thread::spawn(reserve as i32)),
+        routine(Runtime::Wait, "_wait", futex::wait()),
+        routine(Runtime::Wake, "_wake", futex::wake()),
+        routine(Runtime::IgnoreAction, "_ignore_action", ignore_action()),
+        routine(Runtime::Panic, "_panic", panic()),
+        routine(Runtime::RemapPages, "_remap_pages", pages::remap()),
+        emulation(),
+        settings(tables),
+        inputs::bounds(),
+    ];
+    definitions.append(&mut report_if_wanted(calls));
+    definitions.append(&mut system_calls(runtime::calls::CALLS, calls));
+    definitions.append(&mut system_calls(WINDOWS_CALLS, calls));
+    Object::new(definitions, imports(main, fills))
+}
+
+/// `rcx` gets the address of the runtime's cell (the system-call layer's state, then its TLS index), which the import address table
+/// follows. The linker puts both where the thread locals end.
+fn load_import_table(asm: &mut Assembler) {
+    asm.refer(LoadAddress(Register::Rcx), Symbol::Marker(Marker::LocalsEnd));
+}
+
+fn emulation() -> Definition {
+    let mut asm = Assembler::new();
+    load_import_table(&mut asm);
+    asm.append(&Code::new(blobs::system_call(), Vec::new()));
+    let symbol = match linux::emulation() {
+        Symbol::Runtime(it) => it,
+        _ => Runtime::Panic,
+    };
+    routine(symbol, "_windows_system_call", asm.finish_short())
+}
+
+/// Windows counts this space as used memory from the start, and Linux only what is touched. So on Windows the default is
+/// 16 MiB, and `--table-space` still gives a program that builds more tables what it asks for.
+fn windows_table_space(asked: u64) -> u64 {
+    if asked == limits::DEFAULT_TABLE_SPACE_BYTES { 16 << 20 } else { asked }
+}
+
+/// At least a page.
+fn table_bytes(asked: u64) -> u64 {
+    asked.max(4096).min(pages::ADDRESS_SPACE_BYTES)
+}
+
+fn report_if_wanted(wanted: &Calls) -> Vec<Definition> {
+    let id = ItemId::root("report");
+    if !wanted.has(id) {
+        return Vec::new();
+    }
+    vec![routine(Runtime::SystemCall(id), "_report", report::code())]
+}
+
+/// Windows' own calls, which only a program for Windows can make (the `windows` crate declares them):
+/// load a DLL, find a function in it, call it with up to 16 integer arguments, get a window procedure
+/// that queues each message, and read that queue. `asm/emu.c` makes them.
+pub const WINDOWS_CALLS: &[(&str, u16, u8)] = &[
+    ("win32_library", 0x7000, 0),
+    ("win32_symbol", 0x7001, 0),
+    ("win32_call", 0x7002, 0),
+    ("win32_window_procedure", 0x7003, 0),
+    ("win32_next_event", 0x7004, 0),
+    ("win32_keep_open", 0x7005, 0),
+];
+
+fn system_calls(calls: &[(&str, u16, u8)], wanted: &Calls) -> Vec<Definition> {
+    let mut definitions = Vec::new();
+    for call in calls {
+        if wanted.has(ItemId::root(call.0)) {
+            definitions.push(system_call(call.0, call.1, call.2));
+        }
+    }
+    definitions
+}
+
+/// The same routine as on Linux. Only the calls that `blobs.rt` emulates do anything; the others
+/// fail with `ENOSYS`.
+fn system_call(name: &str, number: u16, narrow: u8) -> Definition {
+    let mut asm = Assembler::new();
+
+    if number == linux::SYS_CLOCK_GETTIME {
+        vdso::try_clock(&mut asm);
+    }
+    clear_if_odd(&mut asm, narrow, Register::Rdi);
+    clear_if_odd(&mut asm, narrow / 2, Register::Rsi);
+    clear_if_odd(&mut asm, narrow / 4, Register::Rdx);
+    clear_if_odd(&mut asm, narrow / 8, Register::Rcx);
+    clear_if_odd(&mut asm, narrow / 16, Register::R8);
+    clear_if_odd(&mut asm, narrow / 32, Register::R9);
+
+    asm.emit(Instruction::Mov(Register::R10, assembler::Source::Reg(Register::Rcx)));
+    linux::call(&mut asm, number);
+    asm.emit(Instruction::Ret);
+
+    let symbol = Runtime::SystemCall(ItemId::root(name));
+    routine(symbol, &format!("_{name}"), asm.finish_short())
+}
+
+fn clear_if_odd(asm: &mut Assembler, bits: u8, register: Register) {
+    if bits % 2 == 1 {
+        asm.emit(Instruction::ZeroExtend(register, Width::Bits32));
+    }
+}
+
+fn imports(main: Declaration, fills: &Fills) -> Vec<Declaration> {
+    let mut all = fills.imports.clone();
+    all.push(main);
+    all
+}
+
+fn routine(symbol: Runtime, name: &str, code: Code) -> Definition {
+    let declaration = Declaration::new(Symbol::Runtime(symbol), Name::new(name), Vec::new());
+    Definition::new(declaration, Contents::Code(code))
+}
+
+fn settings(tables: u64) -> Definition {
+    let symbol = Symbol::Runtime(Runtime::Settings);
+    let declaration = Declaration::new(symbol, Name::new("_settings"), Vec::new());
+    Definition::new(declaration, Contents::Zeroed(slots::END as u64 + tables, 8))
+}
+
+/// `ud2` ends the process with an illegal-instruction exception. With no error dialog, Windows just
+/// ends it.
+/// A panic has printed its message. An illegal instruction, which ends the process on Linux, would be
+/// a crash to Windows, with a report; this ends it with the status that Rust's panics have.
+fn panic() -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Instruction::Mov(Register::Rdi, assembler::Source::Imm(PANIC_STATUS)));
+    linux::call(&mut asm, linux::SYS_EXIT_GROUP);
+    asm.emit(Instruction::Ud2);
+    asm.finish_short()
+}
+
+const PANIC_STATUS: i32 = 101;
+
+/// `int3` ends the process with a breakpoint exception, so an overflow can't be mistaken for a panic.
+fn breakpoint() -> Code {
+    Code::new(vec![0xcc, 0x0f, 0x0b], Vec::new())
+}
+
+/// The Linux start asks Linux to ignore `SIGPIPE` with this; the emulation ignores the request.
+fn ignore_action() -> Code {
+    let mut bytes = vec![1];
+    bytes.resize(32, 0);
+    Code::new(bytes, Vec::new())
+}
+
+fn at(base: Register, offset: i32) -> Address {
+    Address { base, offset }
+}

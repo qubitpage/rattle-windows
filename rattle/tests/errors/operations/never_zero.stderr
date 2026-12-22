@@ -1,4 +1,4 @@
-error: only `core`, `alloc`, `os` and `std` can declare this
+error: only `core`, `alloc`, `os`, `std` and `windows` can declare this
  --> never_zero.rt:4:1
   |
 4 | #[never_zero]

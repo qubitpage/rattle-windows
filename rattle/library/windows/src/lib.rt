@@ -1,0 +1,182 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! Windows' own functions, for a program built with `--target x86_64-windows`: load a DLL, find a
+//! function, call it with up to 16 integer or pointer arguments in Microsoft's order, and read the
+//! messages that Windows sends a window. `gui` builds a window, painting and dialogs on these.
+//!
+//! Nothing here has a proof. A call into Windows does what Windows' documentation says, and can do
+//! anything with the memory that a pointer argument names.
+
+#![dialect(Rust)]
+#![targets("x86_64-windows")]
+
+pub mod gui;
+
+mod raw {
+    #[system_call = "win32_library"]
+    pub unsafe fn library(name: *const u8) -> isize;
+
+    #[system_call = "win32_symbol"]
+    pub unsafe fn symbol(library: usize, name: *const u8) -> isize;
+
+    #[system_call = "win32_call"]
+    pub unsafe fn call(function: usize, arguments: *const usize, count: usize) -> isize;
+
+    #[system_call = "win32_window_procedure"]
+    pub unsafe fn window_procedure() -> isize;
+
+    #[system_call = "win32_next_event"]
+    pub unsafe fn next_event(event: *mut usize) -> isize;
+
+    #[system_call = "win32_keep_open"]
+    pub unsafe fn keep_open(yes: usize) -> isize;
+}
+
+/// A loaded DLL.
+#[derive(Clone, Copy)]
+pub struct Library {
+    handle: usize,
+}
+
+/// A function in a DLL.
+#[derive(Clone, Copy)]
+pub struct Function {
+    address: usize,
+}
+
+/// A message that Windows sent to a window: its handle, the message's number and its two arguments.
+#[derive(Clone, Copy)]
+pub struct Event {
+    pub window: usize,
+    pub message: u32,
+    pub wparam: usize,
+    pub lparam: usize,
+}
+
+/// The bytes of `text` and a zero after them.
+pub fn c_string(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for b in text.as_bytes() {
+        bytes.push(*b);
+    }
+    bytes.push(0);
+    bytes
+}
+
+/// `text` in UTF-16, and a zero after it, as Windows' `W` functions take it.
+pub fn wide(text: &str) -> Vec<u16> {
+    let mut units = Vec::new();
+    for c in text.chars() {
+        let v = c as u32;
+        if v < 0x10000 {
+            units.push(v as u16);
+        } else {
+            let w = v - 0x10000;
+            units.push((0xd800 + (w >> 10)) as u16);
+            units.push((0xdc00 + (w & 0x3ff)) as u16);
+        }
+    }
+    units.push(0);
+    units
+}
+
+/// The text of UTF-16 units up to a zero, as Windows' `W` functions give it.
+pub fn text(units: &[u16]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < units.len() && units[i] != 0 {
+        let u = units[i] as u32;
+        i += 1;
+        let c = if u >= 0xd800 && u < 0xdc00 && i < units.len() && units[i] >= 0xdc00 && units[i] < 0xe000 {
+            let low = units[i] as u32 - 0xdc00;
+            i += 1;
+            0x10000 + ((u - 0xd800) << 10) + low
+        } else {
+            u
+        };
+        out.push(char::from_u32(c).unwrap_or('\u{fffd}'));
+    }
+    out
+}
+
+/// The number of the calling thread's last Windows error, for right after a call that failed.
+pub fn last_error() -> u32 {
+    match Library::load("kernel32.dll") {
+        Some(kernel) => unsafe { kernel.get("GetLastError").call(&[]) as u32 },
+        None => 0,
+    }
+}
+
+impl Library {
+    /// Loads a DLL, such as "user32.dll", or gets it if it is loaded.
+    pub fn load(name: &str) -> Option<Library> {
+        let name = c_string(name);
+        let handle = unsafe { raw::library(name.as_ptr()) };
+        if handle > 0 { Some(Library { handle: handle as usize }) } else { None }
+    }
+
+    /// The function that this DLL exports under `name`.
+    pub fn function(&self, name: &str) -> Option<Function> {
+        let name = c_string(name);
+        let address = unsafe { raw::symbol(self.handle, name.as_ptr()) };
+        if address > 0 { Some(Function { address: address as usize }) } else { None }
+    }
+
+    /// The function `name`, which has to exist.
+    pub fn get(&self, name: &str) -> Function {
+        match self.function(name) {
+            Some(f) => f,
+            None => panic!("this Windows has no function {}", name),
+        }
+    }
+}
+
+impl Function {
+    /// The function at an address, such as an entry of a COM object's table.
+    ///
+    /// Unsafe: `call` jumps there.
+    pub unsafe fn at(address: usize) -> Function {
+        Function { address }
+    }
+
+    /// Calls it with these arguments (at most 16) and gives what it returns in `rax`: a number, a handle or a
+    /// pointer. Of a 32-bit result only the low half counts, so write `as u32` or `as i32`. A negative number is
+    /// passed as `n as usize`, and a floating-point one, which has to be among the first four, as
+    /// `x.to_bits() as usize`.
+    ///
+    /// Unsafe: Windows may read or write anything that an argument points to.
+    pub unsafe fn call(&self, arguments: &[usize]) -> usize {
+        if arguments.len() > 16 {
+            panic!("a Windows function was called with {} arguments; the most is 16", arguments.len());
+        }
+        raw::call(self.address, arguments.as_ptr(), arguments.len()) as usize
+    }
+
+    pub fn address(&self) -> usize {
+        self.address
+    }
+}
+
+/// A window procedure that queues each message for `next_event`. It answers `WM_PAINT` by leaving
+/// the window to be painted, and `WM_DESTROY` by ending the message loop.
+pub fn window_procedure() -> usize {
+    unsafe { raw::window_procedure() as usize }
+}
+
+/// Whether a window stays open when its user asks to close it. The program then gets `WM_CLOSE` and decides: it may ask
+/// about unsaved work, and destroys the window itself. At first Windows closes it.
+pub fn keep_open(yes: bool) {
+    unsafe { raw::keep_open(yes as usize) };
+}
+
+/// The oldest message that the window procedure queued, if any.
+pub fn next_event() -> Option<Event> {
+    let mut buffer: [usize; 4] = [0, 0, 0, 0];
+    let got = unsafe { raw::next_event(buffer.as_mut_ptr()) };
+    if got == 1 {
+        Some(Event { window: buffer[0], message: buffer[1] as u32, wparam: buffer[2], lparam: buffer[3] })
+    } else {
+        None
+    }
+}

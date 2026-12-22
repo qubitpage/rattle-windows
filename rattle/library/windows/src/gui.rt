@@ -1,0 +1,336 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! A window, its message loop, painting, and dialogs, on top of user32.dll and gdi32.dll.
+
+use crate::{Event, Function, Library, next_event, wide, window_procedure};
+
+pub const WM_DESTROY: u32 = 0x0002;
+pub const WM_SIZE: u32 = 0x0005;
+pub const WM_SETFOCUS: u32 = 0x0007;
+pub const WM_PAINT: u32 = 0x000f;
+pub const WM_CLOSE: u32 = 0x0010;
+pub const WM_KEYDOWN: u32 = 0x0100;
+pub const WM_CHAR: u32 = 0x0102;
+pub const WM_COMMAND: u32 = 0x0111;
+pub const WM_TIMER: u32 = 0x0113;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
+pub const WM_LBUTTONDOWN: u32 = 0x0201;
+pub const WM_RBUTTONDOWN: u32 = 0x0204;
+
+/// A colour as Windows' COLORREF takes it.
+pub fn rgb(red: u8, green: u8, blue: u8) -> usize {
+    (red as usize) | ((green as usize) << 8) | ((blue as usize) << 16)
+}
+
+/// The low and high 16 bits of an `lparam`, signed, such as a mouse position.
+pub fn point(lparam: usize) -> (i32, i32) {
+    let x = (lparam & 0xffff) as u16 as i16 as i32;
+    let y = ((lparam >> 16) & 0xffff) as u16 as i16 as i32;
+    (x, y)
+}
+
+/// Gives this program's buttons, text boxes and dialogs the look of today's Windows, and sharp text on a screen that is
+/// scaled. Call it first, before `Api::new`. Without it, Windows draws them as it did for the oldest programs.
+///
+/// Other languages put a manifest in the executable for this. Windows' own shell32.dll has one that asks for the same.
+/// It gives `false` if this Windows refuses.
+pub fn use_modern_look() -> bool {
+    let (Some(kernel), Some(user)) = (Library::load("kernel32.dll"), Library::load("user32.dll")) else { return false };
+    let mut folder = [0u16; 300];
+    unsafe {
+        if let Some(aware) = user.function("SetProcessDpiAwarenessContext") {
+            aware.call(&[-4isize as usize]);
+        }
+        kernel.get("GetSystemDirectoryW").call(&[folder.as_mut_ptr() as usize, folder.len()]);
+    }
+    let source = wide("shell32.dll");
+    // ACTCTXW: size and flags (a folder, a resource's number, for the whole process); the file; the processor and the
+    // language; the folder; the resource; the application's name; the module.
+    let context: [u64; 7] = [56 | (0x1c << 32), source.as_ptr() as usize as u64, 0, folder.as_ptr() as usize as u64, 124, 0, 0];
+    unsafe {
+        let handle = kernel.get("CreateActCtxW").call(&[context.as_ptr() as usize]);
+        if handle == usize::MAX {
+            return false;
+        }
+        let mut cookie = [0usize; 1];
+        kernel.get("ActivateActCtx").call(&[handle, cookie.as_mut_ptr() as usize]) as u32 != 0
+    }
+}
+
+/// The functions that a window needs, found once.
+pub struct Api {
+    pub user32: Library,
+    pub gdi32: Library,
+    pub kernel32: Library,
+    register_class: Function,
+    create_window: Function,
+    show_window: Function,
+    update_window: Function,
+    get_message: Function,
+    translate_message: Function,
+    dispatch_message: Function,
+    begin_paint: Function,
+    end_paint: Function,
+    invalidate_rect: Function,
+    get_client_rect: Function,
+    fill_rect: Function,
+    create_brush: Function,
+    delete_object: Function,
+    select_object: Function,
+    set_text_color: Function,
+    set_bk_mode: Function,
+    text_out: Function,
+    message_box: Function,
+    load_cursor: Function,
+    set_timer: Function,
+    destroy_window: Function,
+    module_handle: Function,
+    ellipse: Function,
+    create_font: Function,
+}
+
+impl Api {
+    pub fn new() -> Api {
+        let user32 = Library::load("user32.dll").expect("user32.dll");
+        let gdi32 = Library::load("gdi32.dll").expect("gdi32.dll");
+        let kernel32 = Library::load("kernel32.dll").expect("kernel32.dll");
+        Api {
+            register_class: user32.get("RegisterClassW"),
+            create_window: user32.get("CreateWindowExW"),
+            show_window: user32.get("ShowWindow"),
+            update_window: user32.get("UpdateWindow"),
+            get_message: user32.get("GetMessageW"),
+            translate_message: user32.get("TranslateMessage"),
+            dispatch_message: user32.get("DispatchMessageW"),
+            begin_paint: user32.get("BeginPaint"),
+            end_paint: user32.get("EndPaint"),
+            invalidate_rect: user32.get("InvalidateRect"),
+            get_client_rect: user32.get("GetClientRect"),
+            fill_rect: user32.get("FillRect"),
+            message_box: user32.get("MessageBoxW"),
+            load_cursor: user32.get("LoadCursorW"),
+            set_timer: user32.get("SetTimer"),
+            destroy_window: user32.get("DestroyWindow"),
+            create_brush: gdi32.get("CreateSolidBrush"),
+            delete_object: gdi32.get("DeleteObject"),
+            select_object: gdi32.get("SelectObject"),
+            set_text_color: gdi32.get("SetTextColor"),
+            set_bk_mode: gdi32.get("SetBkMode"),
+            text_out: gdi32.get("TextOutW"),
+            ellipse: gdi32.get("Ellipse"),
+            create_font: gdi32.get("CreateFontW"),
+            module_handle: kernel32.get("GetModuleHandleW"),
+            user32,
+            gdi32,
+            kernel32,
+        }
+    }
+
+    /// Shows a message box and gives the button that closed it (1 for OK).
+    pub fn message_box(&self, title: &str, text: &str) -> usize {
+        let title = wide(title);
+        let text = wide(text);
+        unsafe { self.message_box.call(&[0, text.as_ptr() as usize, title.as_ptr() as usize, 0x40]) }
+    }
+
+    /// Opens a window of this size in the middle of the screen, with this title.
+    pub fn open(&self, title: &str, width: i32, height: i32) -> Window {
+        let class = wide("RattleWindow");
+        let title = wide(title);
+        let instance = unsafe { self.module_handle.call(&[0]) };
+        let cursor = unsafe { self.load_cursor.call(&[0, 32512]) };
+        // WNDCLASSW: style, procedure, extra bytes, instance, icon, cursor, background, menu, class name.
+        let wndclass: [usize; 9] = [3, window_procedure(), 0, instance, 0, cursor, 6, 0, class.as_ptr() as usize];
+        unsafe { self.register_class.call(&[wndclass.as_ptr() as usize]) };
+        let default = 0x80000000usize;
+        let handle = unsafe {
+            self.create_window.call(&[
+                0,
+                class.as_ptr() as usize,
+                title.as_ptr() as usize,
+                0x00cf0000, // WS_OVERLAPPEDWINDOW
+                default,
+                default,
+                width as usize,
+                height as usize,
+                0,
+                0,
+                instance,
+                0,
+            ])
+        };
+        if handle == 0 {
+            panic!("CreateWindowExW failed");
+        }
+        unsafe {
+            self.show_window.call(&[handle, 5]);
+            self.update_window.call(&[handle]);
+        }
+        Window { handle }
+    }
+
+    /// Puts one of Windows' own controls in a window: class "BUTTON", "EDIT", "LISTBOX" and others, with styles from
+    /// Microsoft's documentation. When it is used, `WM_COMMAND` comes with `number` in the low half of `wparam`. The
+    /// result is its handle. It has no size until `place`.
+    pub fn control(&self, window: &Window, class: &str, label: &str, style: usize, number: usize) -> usize {
+        let (class, label) = (wide(class), wide(label));
+        let face = wide("Segoe UI");
+        unsafe {
+            // WS_CHILD | WS_VISIBLE | WS_TABSTOP
+            let handle = self.create_window.call(&[
+                0,
+                class.as_ptr() as usize,
+                label.as_ptr() as usize,
+                0x5001_0000 | style,
+                0,
+                0,
+                0,
+                0,
+                window.handle,
+                number,
+                self.module_handle.call(&[0]),
+                0,
+            ]);
+            let height = -(self.scale(window, 15) as isize);
+            let font = self.create_font.call(&[
+                height as usize, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr() as usize,
+            ]);
+            // WM_SETFONT
+            self.user32.get("SendMessageW").call(&[handle, 0x30, font, 1]);
+            handle
+        }
+    }
+
+    /// Moves a control to (x, y) in its window, with this size.
+    pub fn place(&self, control: usize, x: i32, y: i32, width: i32, height: i32) {
+        unsafe {
+            self.user32.get("MoveWindow").call(&[control, x as usize, y as usize, width.max(0) as usize, height.max(0) as usize, 1]);
+        }
+    }
+
+    /// Has the keyboard go to this control or window.
+    pub fn focus(&self, handle: usize) {
+        unsafe { self.user32.get("SetFocus").call(&[handle]) };
+    }
+
+    /// `n` pixels of a plain screen on the one that shows this window, which may be scaled.
+    pub fn scale(&self, window: &Window, n: i32) -> i32 {
+        let dpi = match self.user32.function("GetDpiForWindow") {
+            Some(f) => unsafe { f.call(&[window.handle]) as u32 as i32 },
+            None => 96,
+        };
+        if dpi > 0 { n * dpi / 96 } else { n }
+    }
+
+    /// The width and height of the inside of a window.
+    pub fn size(&self, window: &Window) -> (i32, i32) {
+        let mut rect: [i32; 4] = [0, 0, 0, 0];
+        unsafe { self.get_client_rect.call(&[window.handle, rect.as_mut_ptr() as usize]) };
+        (rect[2], rect[3])
+    }
+
+    /// Waits for the next message to any window, and gives the events that it caused. `None` when the
+    /// message loop has ended (the last window was destroyed).
+    pub fn wait(&self) -> Option<Vec<Event>> {
+        let mut message: [usize; 6] = [0, 0, 0, 0, 0, 0];
+        let got = unsafe { self.get_message.call(&[message.as_mut_ptr() as usize, 0, 0, 0]) } as u32;
+        if got == 0 || got == 0xffffffff {
+            return None;
+        }
+        unsafe {
+            self.translate_message.call(&[message.as_ptr() as usize]);
+            self.dispatch_message.call(&[message.as_ptr() as usize]);
+        }
+        let mut events = Vec::new();
+        loop {
+            match next_event() {
+                Some(e) => events.push(e),
+                None => break,
+            }
+        }
+        Some(events)
+    }
+
+    /// Asks Windows to send `WM_PAINT` for the whole window.
+    pub fn repaint(&self, window: &Window) {
+        unsafe { self.invalidate_rect.call(&[window.handle, 0, 0]) };
+    }
+
+    /// Sends `WM_TIMER` with this number every `milliseconds`.
+    pub fn timer(&self, window: &Window, number: usize, milliseconds: u32) {
+        unsafe { self.set_timer.call(&[window.handle, number, milliseconds as usize, 0]) };
+    }
+
+    pub fn close(&self, window: &Window) {
+        unsafe { self.destroy_window.call(&[window.handle]) };
+    }
+
+    /// Paints the window: `draw` gets a `Canvas` that is valid until it returns.
+    pub fn paint<F: FnOnce(&Canvas)>(&self, window: &Window, draw: F) {
+        let mut paint: [usize; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let dc = unsafe { self.begin_paint.call(&[window.handle, paint.as_mut_ptr() as usize]) };
+        let mut rect: [i32; 4] = [0, 0, 0, 0];
+        unsafe { self.get_client_rect.call(&[window.handle, rect.as_mut_ptr() as usize]) };
+        unsafe { self.set_bk_mode.call(&[dc, 1]) };
+        let canvas = Canvas { api: self, dc, width: rect[2], height: rect[3] };
+        draw(&canvas);
+        unsafe { self.end_paint.call(&[window.handle, paint.as_ptr() as usize]) };
+    }
+}
+
+/// An open window.
+pub struct Window {
+    pub handle: usize,
+}
+
+/// What a window's painting draws on.
+pub struct Canvas<'a> {
+    api: &'a Api,
+    dc: usize,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn fill(&self, x: i32, y: i32, width: i32, height: i32, colour: usize) {
+        let rect: [i32; 4] = [x, y, x + width, y + height];
+        unsafe {
+            let brush = self.api.create_brush.call(&[colour]);
+            self.api.fill_rect.call(&[self.dc, rect.as_ptr() as usize, brush]);
+            self.api.delete_object.call(&[brush]);
+        }
+    }
+
+    pub fn circle(&self, x: i32, y: i32, radius: i32, colour: usize) {
+        unsafe {
+            let brush = self.api.create_brush.call(&[colour]);
+            let old = self.api.select_object.call(&[self.dc, brush]);
+            self.api.ellipse.call(&[
+                self.dc,
+                (x - radius) as usize,
+                (y - radius) as usize,
+                (x + radius) as usize,
+                (y + radius) as usize,
+            ]);
+            self.api.select_object.call(&[self.dc, old]);
+            self.api.delete_object.call(&[brush]);
+        }
+    }
+
+    /// Writes `text` with its top left corner at (x, y), in a font `size` pixels high.
+    pub fn text(&self, x: i32, y: i32, size: i32, text: &str, colour: usize) {
+        let face = wide("Segoe UI");
+        let units = wide(text);
+        unsafe {
+            let font = self.api.create_font.call(&[
+                size as usize, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr() as usize,
+            ]);
+            let old = self.api.select_object.call(&[self.dc, font]);
+            self.api.set_text_color.call(&[self.dc, colour]);
+            self.api.text_out.call(&[self.dc, x as usize, y as usize, units.as_ptr() as usize, units.len() - 1]);
+            self.api.select_object.call(&[self.dc, old]);
+            self.api.delete_object.call(&[font]);
+        }
+    }
+}

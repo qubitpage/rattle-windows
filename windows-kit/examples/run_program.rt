@@ -1,0 +1,65 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! Starts another program with CreateProcessW, waits for it and gives its exit status. It also shows how to lay out
+//! Windows' structures.
+//! run_program cmd /c dir
+
+#![dialect(Rust)]
+#![targets("x86_64-windows")]
+
+use std::process::ExitCode;
+use windows::{Library, last_error, wide};
+
+/// The program's exit status, or the number of Windows' error if it didn't start.
+fn run(command: &str) -> Result<u32, u32> {
+    let kernel = Library::load("kernel32.dll").expect("kernel32.dll");
+    let mut command = wide(command);
+    // STARTUPINFOW is 104 bytes, and its first 4 say so. As u64s, it also has the 8-byte alignment that it needs.
+    let mut startup: [u64; 13] = [0; 13];
+    startup[0] = 104;
+    // PROCESS_INFORMATION: two handles, then two 32-bit numbers.
+    let mut process: [u64; 3] = [0; 3];
+    unsafe {
+        let started = kernel.get("CreateProcessW").call(&[
+            0,
+            command.as_mut_ptr() as usize,
+            0,
+            0,
+            0, // It inherits no handles.
+            0,
+            0,
+            0,
+            startup.as_mut_ptr() as usize,
+            process.as_mut_ptr() as usize,
+        ]) as u32;
+        if started == 0 {
+            return Err(last_error());
+        }
+        let (handle, thread) = (process[0] as usize, process[1] as usize);
+        kernel.get("WaitForSingleObject").call(&[handle, 0xffff_ffff]);
+        let mut code: [u32; 1] = [0];
+        kernel.get("GetExitCodeProcess").call(&[handle, code.as_mut_ptr() as usize]);
+        kernel.get("CloseHandle").call(&[thread]);
+        kernel.get("CloseHandle").call(&[handle]);
+        Ok(code[0])
+    }
+}
+
+fn main() -> ExitCode {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    if words.is_empty() {
+        eprintln!("usage: run_program COMMAND [ARGUMENT]...");
+        return ExitCode::from(2);
+    }
+    match run(&words.join(" ")) {
+        Ok(code) => {
+            println!("it ended with {}", code);
+            ExitCode::from(code as u8)
+        }
+        Err(error) => {
+            eprintln!("Windows error {}", error);
+            ExitCode::FAILURE
+        }
+    }
+}
